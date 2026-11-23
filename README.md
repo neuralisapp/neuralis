@@ -1,18 +1,33 @@
-![Neuralis — self-hosted AI operating system for your team and agents](https://docs.neuralisapp.com/img/neuralis-banner.jpg)
+[![The Neuralis workspace: a person asks an agent to turn launch notes into a launch hub (click for the full video)](https://docs.neuralisapp.com/img/readme/neuralis-hero.gif)](https://neuralisapp.com/media/hero-desktop.mp4)
 
-**Self-hosted AI operating system for your team and agents.**
+**Neuralis — the self-hosted AI operating system for your team and agents.**
 
-Build a campaign dashboard with an agent, then use it together in a shared project.
+Build a campaign dashboard with an agent, then use it together in a shared project. Neuralis is a self-hosted, multi-agent and multiplayer AI platform built around one package protocol: people and agents work in shared projects, on infrastructure you control.
 
-[Watch the film](https://www.youtube.com/watch?v=yzsJvKtSxm4) · [Try the interactive demo](https://neuralisapp.com/demo?story=campaign-report) — in your browser, with sample data
-
-[Website](https://neuralisapp.com) · [Documentation](https://docs.neuralisapp.com) · [Install](https://docs.neuralisapp.com/getting-started/installation) · [Releases](https://github.com/neuralisapp/neuralis/releases) · [Docker Hub](https://hub.docker.com/r/neuralisapp/neuralis) · [npm](https://www.npmjs.com/package/neuralis) · [X](https://x.com/neuralis_app) · [Threads](https://www.threads.com/@neuralis_app) · [YouTube](https://www.youtube.com/@neuralis_app)
+[Website](https://neuralisapp.com) · [Documentation](https://docs.neuralisapp.com) · [Interactive demo](https://neuralisapp.com/demo?story=campaign-report) · [Watch the film](https://www.youtube.com/watch?v=yzsJvKtSxm4) · [Releases](https://github.com/neuralisapp/neuralis/releases) · [Docker Hub](https://hub.docker.com/r/neuralisapp/neuralis) · [npm](https://www.npmjs.com/package/neuralis)
 
 Runs on Linux and Windows (WSL2) with Docker, from source on Linux and macOS, or as a desktop app on Windows, Linux and macOS (preview) · [Source-available under FSL-1.1-ALv2](https://docs.neuralisapp.com/enterprise/licensing) · Apache-2.0 package contract
 
-Neuralis is a self-hosted, multi-agent and multiplayer AI platform built around one package protocol. It gives organizations a shared place to run agents, work with their knowledge and extend the workspace on infrastructure they control. Models, tools, files and everyday applications meet inside projects with explicit identities and permissions.
+Install on Linux or WSL2 with Docker (every other install and what it needs: [Requirements](#requirements)):
 
-An agent has a persistent identity, memory, access to a scoped filesystem and a place on the team's calendar. It can work through chat, scheduled workflows, tools and a virtual desktop. The aim is useful ongoing work with clear responsibility, rather than a succession of disconnected prompts.
+```bash
+curl -fsSL https://neuralisapp.com/install.sh | sh
+```
+
+Then connect a model in Admin → Credentials: your ChatGPT subscription (Connect with ChatGPT, for Codex models), a provider API key, or a local model server such as Ollama.
+
+## What you get
+
+- **People and agents in one project.** A project is shared by its people and its agents: members join with a role, and its agents, conversations, sources and packages belong to the project. ([Core concepts](https://docs.neuralisapp.com/getting-started/core-concepts#project))
+- **An agent holds a seat.** It works under the same roles as the people: the grants that decide what a person sees also decide which tools, skills and files the agent's model is told about. ([Roles](https://docs.neuralisapp.com/enterprise/roles))
+- **One workspace of apps.** Chat, Calendar, Terminal, Files, Admin and Machine. A package adds its own app through the same contract, as a widget, a dock entry or a chat card. ([Workspace](https://docs.neuralisapp.com/getting-started/workspace))
+- **Scheduled work.** A workflow (beta) fires an agent's instruction on a timezone-aware schedule, from a webhook, from a channel message or on demand. ([Workflows](https://docs.neuralisapp.com/agent-core/workflows))
+- **One filesystem over your sources.** Each project gets one URI-addressed filesystem over all its sources. Indexing and keyword search need no embedding model. ([Brain core](https://docs.neuralisapp.com/brain-core))
+- **A virtual desktop.** Every user can have a persistent Linux desktop in its own container, streamed into the workspace; agents drive a real Chromium, the whole desktop and a shell in it. ([Machine core](https://docs.neuralisapp.com/machine-core))
+- **The models you choose.** Anthropic, OpenAI, Google Gemini, xAI Grok, DeepSeek, Moonshot Kimi, Alibaba Qwen and MiniMax through one provider layer, and any Ollama-native or OpenAI-compatible server as a custom endpoint. ([Providers and models](https://docs.neuralisapp.com/agent-core/providers-and-models))
+- **MCP in both directions.** The host is itself an MCP server for Claude Desktop, Cursor, VS Code, ChatGPT or any MCP client, and agents connect out to MCP servers with OAuth in the member's own scope. ([MCP access](https://docs.neuralisapp.com/enterprise/mcp-access))
+- **Your own computers.** A member's laptop, or the server itself, pairs with a host as a device and lends it folders as sources, a shell and terminals. ([Devices](https://docs.neuralisapp.com/getting-started/devices))
+- **One package protocol.** Every capability is a package on one contract, and the built-in apps use the same contract an outside developer does. Skills in the agentskills.io `SKILL.md` layout load unchanged. ([Package system](https://docs.neuralisapp.com/package-system))
 
 ## Requirements
 
@@ -29,13 +44,9 @@ Ubuntu's own `nodejs` package is older than 26: install 26 from NodeSource or wi
 
 ## Quick start
 
-Setup runs from the image itself: it writes the session secret, the data folders, the first owner account and a `docker-compose.yml` into a folder of your own, and the stack runs from that folder. Node.js is not needed. On Linux or WSL2, one command checks Docker, creates `~/.neuralis` and `~/neuralis`, runs setup from the image in your terminal, offers to start Neuralis and installs the `neuralis` command for every later operator step:
+### Docker (recommended)
 
-```bash
-curl -fsSL https://neuralisapp.com/install.sh | sh
-```
-
-To read the script first: `curl -fsSLO https://neuralisapp.com/install.sh && sh install.sh`. The manual form, which is what the installer runs:
+The one-line installer above checks Docker, creates `~/.neuralis` and `~/neuralis`, runs setup from the image in your terminal, offers to start Neuralis and installs the `neuralis` command for every later operator step. Node.js is not needed. To read the script first: `curl -fsSLO https://neuralisapp.com/install.sh && sh install.sh`. The manual form, which is what the installer runs:
 
 ```bash
 NEURALIS_TAG=latest   # or a release tag: https://hub.docker.com/r/neuralisapp/neuralis/tags
@@ -48,11 +59,11 @@ docker run -it --rm --user "$(id -u):$(id -g)" \
 docker compose up -d
 ```
 
-Setup asks for the owner account (the password twice) and the address users reach Neuralis on, plus a free port when one is taken; provider keys, embedding and local LLM servers are added in the app afterwards, and `setup --advanced` asks every question instead. The first line picks the release: `latest`, or the tag of the release you want. Setup records the exact release it ran from in `.env` (`NEURALIS_IMAGE_TAG`), so the stack never runs a moving tag. Neuralis then answers on http://localhost:3100 with Qdrant beside it — when a port is already taken, setup names it and offers a free one; sign in with the owner account setup created.
+Setup asks for the owner account (the password twice) and the address users reach Neuralis on. It writes the session secret, the data folders, the first owner account and a `docker-compose.yml` into that folder, and records the exact release it ran from in `.env` (`NEURALIS_IMAGE_TAG`), so the stack never runs a moving tag. Neuralis then answers on http://localhost:3100 with Qdrant beside it; sign in with the owner account setup created. Provider keys, embedding and local model servers are added in the app afterwards; `setup --advanced` asks every question instead.
 
-An instance that has not been set up yet answers every page with a static "Neuralis is not set up yet" page (HTTP 503) that names the setup commands, and every API call with `503 {"error":"setup_required"}`. A running host answers `/api/health` with 200 — `degraded` in the body while a package reports a partial state, such as a vector store that does not answer yet: the host serves, and search and indexing continue by themselves once the store answers; the [deployment guide](https://docs.neuralisapp.com/enterprise/deployment) lists the health answers and the image's healthcheck.
+### npm project
 
-The same install as an npm project, with every operator command as `npx neuralis <command>` (what it needs: the npm row of the requirements above):
+The same install as an npm project pinned to one exact release, with every operator command as `npx neuralis <command>`:
 
 ```bash
 npm create neuralis my-neuralis   # an install folder pinned to one exact release
@@ -61,66 +72,55 @@ npx neuralis setup                # data folders, secret, first owner, docker-co
 docker compose up -d
 ```
 
-Without Docker, the same host runs on the machine itself, supervised by `neuralis up`: the [desktop app](https://docs.neuralisapp.com/getting-started/desktop-app) ships the image's host tree with Node.js and Qdrant and starts it that way, on the same data home as a Docker install (`~/.neuralis`), listening only on `127.0.0.1`. A vector store that does not answer at start does not hold the host back: it starts, `up`'s `ready` line says `vectorsReason: "unreachable"`, and `up` keeps starting a vector store in Docker until it answers. The Docker stack and the desktop host never run on one data home together: whichever starts second refuses and names the holder. `neuralis status --json` reports it and `neuralis down` stops it; `neuralis tunnel on DOMAIN` reaches a host from anywhere through a Cloudflare named tunnel, and `setup --native --yes --lan on` puts the desktop host on this network. The shipped operations skill covers every flag and exit code, adopting a Docker install's data home and local models; [platforms](https://docs.neuralisapp.com/getting-started/platforms) has what differs per OS.
+### Desktop app and native host
 
-The [installation guide](https://docs.neuralisapp.com/getting-started/installation) covers other topologies and [what to do if something fails](https://docs.neuralisapp.com/getting-started/installation#if-something-fails), [updating](https://docs.neuralisapp.com/getting-started/updating) moves each kind of install to a new release; [first run](https://docs.neuralisapp.com/getting-started/first-run) covers the first steps in the workspace.
+Without Docker, the same host runs on the machine itself, supervised by `neuralis up`. The [desktop app](https://docs.neuralisapp.com/getting-started/desktop-app) ships the host with Node.js and Qdrant and starts it that way, on the same data home as a Docker install (`~/.neuralis`), listening only on `127.0.0.1`. The Docker stack and the desktop host never run on one data home together: whichever starts second refuses and names the holder. [Platforms](https://docs.neuralisapp.com/getting-started/platforms) lists what differs per OS.
+
+### Next steps
+
+[First run](https://docs.neuralisapp.com/getting-started/first-run) covers the first steps in the workspace. The [installation guide](https://docs.neuralisapp.com/getting-started/installation) covers other topologies and [what to do if something fails](https://docs.neuralisapp.com/getting-started/installation#if-something-fails), and [updating](https://docs.neuralisapp.com/getting-started/updating) moves each kind of install to a new release.
 
 ![A configured Neuralis workspace with Calendar and Chat open](https://docs.neuralisapp.com/img/getting-started/workspace-1.webp)
 
 *A configured installation with Calendar and Chat beside each other. The workspace, agent choices and installed packages reflect this installation.*
 
-## A workspace for people and agents
-
-Multiplayer means people collaborate with agents in shared projects and conversations. A project holds its members, agents, files, roles and limits. Agents can have different instructions and model choices while working with the knowledge their project makes available.
-
-The workspace brings together Chat, Files, Calendar, Terminal, Admin and Machine applications. Open applications can be arranged in tiled, canvas or grid layouts, minimized to the dock and restored. Packages contribute these applications through App surfaces: widgets, dock entries and chat cards described by the same contract.
-
-One launcher brings Apps, Agents and Layout together, with open windows above the app and agent grids. Phone mode uses a compact scrolling dock whose order and hidden entries are saved separately from the desktop, per signed-in user and project in the browser.
-
-Shared projects do not imply simultaneous writes to one conversation or a highly available cluster. Workflows and messaging channels currently run in a single process. The maturity table below records those boundaries so an installation can be planned around what works today.
-
-## Four capability packages, one host
+## How it fits together
 
 The host supplies sign-in, project membership, roles, limits, the workspace shell and generic package routing. The product capabilities belong to packages:
 
-- **[Agent core](https://docs.neuralisapp.com/agent-core)** runs agents across multiple model providers, with durable conversations, skills, delegation, approvals, workflows, scheduling, messaging channels and the terminal. Agents can use external MCP servers, and authorized external clients can reach their tools through MCP.
-- **[Brain core](https://docs.neuralisapp.com/brain-core)** provides the shared URI-addressed filesystem, memory and search. Indexing, text search and source-discovered skills work without an embedding model or embedding API costs; an optional model adds semantic search. Connectors bring sources into the filesystem, with scope and path policies governing what each caller can read or change.
-- **[Admin](https://docs.neuralisapp.com/admin)** provides project and platform administration: members, roles, credentials, configuration, usage, audit and health. Its server-side gates govern every action, including actions initiated outside its interface.
-- **[Machine core](https://docs.neuralisapp.com/machine-core)** provides a Linux virtual desktop that people can view and authorized agents can drive through browser and desktop automation. Machines require a Docker engine and have their own grants and isolation boundaries.
+- **[Agent core](https://docs.neuralisapp.com/agent-core)** runs agents across multiple model providers, with durable conversations, skills, delegation, approvals, workflows, scheduling, messaging channels and the terminal.
+- **[Brain core](https://docs.neuralisapp.com/brain-core)** provides the shared URI-addressed filesystem, memory and search. Connectors bring sources into the filesystem, with scope and path policies governing what each caller can read or change.
+- **[Admin](https://docs.neuralisapp.com/admin)** provides project and platform administration: members, roles, credentials, configuration, usage, audit and health.
+- **[Machine core](https://docs.neuralisapp.com/machine-core)** provides a Linux virtual desktop that people can view and authorized agents can drive. Machines require a Docker engine.
 
-These packages share a contract without putting their business logic into the host.
-
-## Extend work through the package protocol
-
-A package declares what it contributes: skills, instructions, rules, agents, workflows, tools, routes, connectors and App surfaces. Contributions have explicit schemas and access requirements. The host discovers and routes them through the package system, so adding a capability does not require a new product-specific branch in the host.
-
-Packages reach an installation in three ways. Administrators can install real packages into the host — while it runs (`neuralis package install`, approved by a role holding `platform.packages.approve`, applied at a restart) or built into the image as host dependencies; these run as native packages with full trust and must be vetted like other dependencies. Project packages can be dropped into a project's `_packages/` directory, with code confined to the WebAssembly sandbox. Markdown source packages are discovered directly in synced sources, without a separate installation step.
-
-[Agent Skills](https://docs.neuralisapp.com/package-system/skills) and recognized Claude Code, Cursor, Codex, Gemini and Copilot markdown conventions can join the same scoped catalog. This imports supported content, not entire foreign runtimes: hooks and MCP server definitions from those layouts are not loaded. The protocol is designed to connect an ecosystem of capabilities while keeping the installing host responsible for trust.
-
-## Knowledge that stays connected to its source
-
-Brain core treats reachable sources as one governed filesystem. Local folders, shared project data, stored brain content and supported connectors are addressed through URIs. Files remain associated with their source and scope while indexing makes their content searchable to callers who have access.
+A package declares what it contributes: skills, instructions, rules, agents, workflows, tools, routes, connectors and App surfaces. Packages arrive three ways: installed into the host by an administrator, dropped into a project's `_packages/` folder, or discovered as markdown in a synced source with no install step. A package's trust comes from how it arrived, never from its own manifest. What a team already wrote for another AI tool loads as it is: a synced repository's `.claude/`, `.cursor/` or `.github/` folder contributes its markdown; imported hooks and MCP definitions are not loaded. ([Package system](https://docs.neuralisapp.com/package-system) · [Source packages](https://docs.neuralisapp.com/package-system/source-packages))
 
 ![The Files application with its source tree and Sources controls](https://docs.neuralisapp.com/img/packages/brain-core-files-1.webp)
 
 *Files and Sources in a configured workspace. Source attachment and path policies determine which content a person or agent can reach.*
 
-The loop works in both directions: sources supply knowledge and markdown capabilities, while packages add connectors that bring further sources into the brain. Credentials remain in the encrypted credential store, rather than becoming workspace files or agent instructions.
+## Security and governance
 
-## Infrastructure and governance you control
+- **Deny by default.** Every request, from a person, an agent, a skill script, a scheduled run or an MCP client, passes the same six deny-by-default layers. ([Security model](https://docs.neuralisapp.com/enterprise/security))
+- **Four scopes.** Platform, project, user and agent run through the whole system. Credentials use all four and stay in the encrypted credential store, never in workspace files or agent instructions.
+- **Per path.** Read, write and exec are decided per caller and per path, by the same evaluator at the route, the UI, the shell and the vector index. ([URI policies](https://docs.neuralisapp.com/package-system/uri-policies))
+- **Spend limits.** USD caps are set per project, role, user and agent, on daily, weekly or monthly windows, and checked before every step of a turn. ([Limits](https://docs.neuralisapp.com/enterprise/multi-tenancy#per-project-limits))
+- **Audit.** An append-only audit log records logins, credential use, rule edits and every shell command.
+- **Sign-in.** Email and password; people join by a one-time invite link bound to their email and role. OIDC and SAML single sign-on are not available.
+- **Confined shells.** Confined shells depend on a Linux kernel with Landlock support. A paired device runs anyone else's commands only inside its operating system's sandbox, once that sandbox has proven itself on the machine. ([Devices](https://docs.neuralisapp.com/getting-started/devices))
 
-Neuralis is intended for organizations running on their own machines, on-premises infrastructure or private cloud. Model choice includes supported hosted providers and operator-configured endpoints. Provider credentials can resolve at different scopes, while project roles and spending limits govern work under the caller's identity.
+Review the [security model](https://docs.neuralisapp.com/enterprise/security) and the [deployment guide](https://docs.neuralisapp.com/enterprise/deployment) before choosing a topology. To report a vulnerability, see the [security policy](https://github.com/neuralisapp/neuralis/blob/main/SECURITY.md).
 
-Requests from people, agents, scheduled workflows, skill scripts, the `neuralis` command-line client and external MCP clients pass the same deny-by-default boundaries. Identity, project membership, feature grants, package trust and path policies each have a role. Audit records make sensitive actions inspectable.
+## Documentation
 
-Today sign-in uses email and password; OIDC and SAML single sign-on are not available. A project administrator — or an agent with the invite skill — can invite a person by a one-time link bound to their email and role (valid for `inviteLinkTtlHours`, 7 days by default): the person chooses their own password, or joins with the account they already have. Confined shells depend on a Linux kernel with Landlock support. The optional host access plane reaches a machine only after its owner pairs it as a device; anyone else's commands run there only while the OS sandbox confines them — Landlock on Linux, Seatbelt on macOS, Microsoft Execution Containers on Windows 11 (pending verification) — once it has proven itself on that machine; a machine whose sandbox has not proven itself serves its owner alone. Review the [security model](https://docs.neuralisapp.com/enterprise/security) and [deployment guide](https://docs.neuralisapp.com/enterprise/deployment) before choosing a topology.
-
-## Start with a deployment that fits
-
-The Neuralis beta is available through `npm create neuralis`, the `neuralisapp/neuralis` Docker image and a validated, history-free public host repository snapshot. Review the beta maturity and the requirements above before choosing a deployment. `npm create neuralis` makes an install folder that is an ordinary npm project depending on one exact `neuralis` release, with every operator command as `npx neuralis <command>`; [updating](https://docs.neuralisapp.com/getting-started/updating) moves each kind of install, its image tag and companion images to a new release together. The setup wizard creates a missing data home and installation state, seeds the first owner and project, and preserves existing decisions on a rerun. The separate [`@neuralis/cli`](https://docs.neuralisapp.com/getting-started/cli) client signs a person in from their own machine, calls package routes as that person, and starts Claude Code or Codex with an agent's skills, tools and context.
-
-Continue with [first run](https://docs.neuralisapp.com/getting-started/first-run), the [workspace guide](https://docs.neuralisapp.com/getting-started/workspace) and [package authoring](https://docs.neuralisapp.com/package-system). Operator procedures live in the shipped operations skill; public source-domain READMEs explain the [workspace package bridge](https://github.com/neuralisapp/neuralis/tree/main/src/workspace/packages), [widget lifecycle](https://github.com/neuralisapp/neuralis/tree/main/src/workspace/widgets), [server package runtime](https://github.com/neuralisapp/neuralis/tree/main/src/server/packages) and [package API](https://github.com/neuralisapp/neuralis/tree/main/src/app/api/packages). Documentation is also available as [agent-readable text](https://docs.neuralisapp.com/llms.txt).
+| You want to… | Read |
+|---|---|
+| Take the first steps in a new workspace | [First run](https://docs.neuralisapp.com/getting-started/first-run) · [Workspace guide](https://docs.neuralisapp.com/getting-started/workspace) |
+| Run Neuralis for a team | [Deployment](https://docs.neuralisapp.com/enterprise/deployment) · [Updating](https://docs.neuralisapp.com/getting-started/updating) |
+| Work from your own machine, or start Claude Code or Codex with an agent's skills and tools | [`@neuralis/cli`](https://docs.neuralisapp.com/getting-started/cli) |
+| Build a package | [Package authoring](https://docs.neuralisapp.com/package-system) |
+| Read the host's code | [Workspace package bridge](https://github.com/neuralisapp/neuralis/tree/main/src/workspace/packages) · [Widget lifecycle](https://github.com/neuralisapp/neuralis/tree/main/src/workspace/widgets) · [Server package runtime](https://github.com/neuralisapp/neuralis/tree/main/src/server/packages) · [Package API](https://github.com/neuralisapp/neuralis/tree/main/src/app/api/packages) |
+| Give the docs to an agent | [llms.txt](https://docs.neuralisapp.com/llms.txt) |
 
 ## Maturity
 
@@ -149,6 +149,10 @@ As of 2026-11-02. Scores measure development against documented promises and pla
 | Messaging channels | preview | 55 | Telegram and WhatsApp are the only messaging platforms. |
 | Ecosystem import | stable | 85 | Imported content is markdown only: hooks and MCP server definitions in a foreign layout are not loaded. |
 | Marketplace | preview | 70 | The marketplace is not publicly hosted; it runs as a local deployment only. |
+
+## Community
+
+[X](https://x.com/neuralis_app) · [Threads](https://www.threads.com/@neuralis_app) · [LinkedIn](https://www.linkedin.com/company/neuralis-app/) · [YouTube](https://www.youtube.com/@neuralis_app) · [GitHub Discussions](https://github.com/neuralisapp/neuralis/discussions)
 
 ## License
 
