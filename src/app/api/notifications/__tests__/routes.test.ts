@@ -41,7 +41,11 @@ vi.mock('@/server/auth/memberSession', () => ({ resolveMember: mocks.resolveMemb
 vi.mock('@/server/packages/runtime', () => ({
   getCommunityPackageRegistry: () => ({ getPackage: (id: string) => (mocks.missingPackages.has(id) ? undefined : { id }) }),
 }));
-vi.mock('@/server/packages/packageVisibility', () => ({ isPackageDefinitionVisible: mocks.isPackageDefinitionVisible }));
+vi.mock('@/server/packages/packageVisibility', () => ({
+  isPackageDefinitionVisible: mocks.isPackageDefinitionVisible,
+  // No hosted name here: the caller's definition is the registry's.
+  callerDefinitionOf: (id: string) => (mocks.missingPackages.has(id) ? undefined : { id }),
+}));
 
 const FAILED: PackageEventDeclaration = {
   id: 'workflow.run.failed',
@@ -63,8 +67,10 @@ let hidden: Set<string>;
 let throwing: Set<string>;
 const events = {
   subscribe: vi.fn(),
-  isVisible: vi.fn(async (e: NeuralisEvent) => {
+  isVisible: vi.fn(async (e: NeuralisEvent, reader: SessionContext) => {
     if (throwing.has(e.subjectId)) throw new Error('index not loaded');
+    // A runner's level covers its own user only here (the hub's rule, stood in).
+    if (e.publisher !== undefined) return e.publisher === `user:p1:${reader.userId}`;
     return !hidden.has(e.subjectId);
   }),
   declarationOf: (type: string) => DECLS.find((d) => d.type === type),
@@ -208,6 +214,25 @@ const list = async (query = '') =>
     rows?: Array<{ subjectId: string; read: boolean }>;
     groups?: Array<{ key: string; packageId: string; dock?: string; total: number; unread: number; rows: Array<{ subjectId: string }> }>;
   };
+
+describe('a package runner\'s row is judged by the level that published it', () => {
+  it('listed for the reader the publishing level covers, never served with its level; hidden (and kept unread) for another member', async () => {
+    await deliverNotification('p1', 'me', { ...row('wf-mine'), publisher: 'user:p1:me' });
+    await deliverNotification('p1', 'me', { ...row('wf-theirs'), publisher: 'user:p1:u' });
+    const served = (await list()).rows!;
+    expect(served.map((r) => r.subjectId)).toEqual(['wf-mine']);
+    expect(Object.keys(served[0]!)).not.toContain('publisher');
+    expect(await unreadIds()).toHaveLength(2);
+    const judged = events.isVisible.mock.calls.map(([e]) => (e as NeuralisEvent).publisher);
+    expect(judged).toEqual(expect.arrayContaining(['user:p1:me', 'user:p1:u']));
+  });
+
+  it('paired control: an older row without a level is judged exactly as before', async () => {
+    await deliverNotification('p1', 'me', row('wf-old'));
+    expect((await list()).rows!.map((r) => r.subjectId)).toEqual(['wf-old']);
+    expect((events.isVisible.mock.calls.at(-1)![0] as NeuralisEvent).publisher).toBeUndefined();
+  });
+});
 
 describe('the list re-judges; only a DEFINITIVE denial drops the unread entry', () => {
   it('the owning predicate saying no (or throwing) HIDES the row and keeps it unread', async () => {

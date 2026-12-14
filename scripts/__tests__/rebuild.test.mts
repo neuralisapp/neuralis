@@ -1,9 +1,11 @@
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -19,9 +21,10 @@ import assert from 'node:assert/strict';
 // and print a passing TAP summary (`# pass 9`) while vitest collected ZERO tests
 // and failed the file — a suite that looked green in its own output and red in
 // the runner's. Read the exit code, never the TAP tail.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { sha256Dir } from '../build/treeDigest.mjs';
-import { composeAppImage } from '../rebuild.mts';
+import { applyBurnTransition, composeAppImage } from '../rebuild.mts';
+import { planBurn } from '../setup/compose.mts';
 
 type Scenario = {
   buildCode?: number;
@@ -41,7 +44,9 @@ type Scenario = {
   /** Installed tree only: what the regeneration writes as the install folder's docker-compose.yml. */
   composeText?: string;
   /** The container answers `compose ps` and `docker cp` hands back this build report. */
-  report?: { uiCompat?: unknown; lock?: string; trackedSha?: string };
+  report?: { uiCompat?: unknown; burned?: unknown };
+  /** The install record the home holds before the run (`<home>/app/config/packages.lock.json`). */
+  record?: unknown;
   /** What `upgrade --check` would list for the new build (the pending offline data formats). */
   pending?: string[];
 };
@@ -101,8 +106,7 @@ if (args[0] === 'cp') {
   if (!scenario.report) finish(1, '', 'no such path');
   const dest = args[2];
   if (scenario.report.uiCompat) fs.writeFileSync(dest + '/ui-compat.json', JSON.stringify(scenario.report.uiCompat));
-  if (scenario.report.lock) fs.writeFileSync(dest + '/pnpm-lock.yaml', scenario.report.lock);
-  if (scenario.report.trackedSha) fs.writeFileSync(dest + '/tracked-lock.sha256', scenario.report.trackedSha + '\\n');
+  if (scenario.report.burned) fs.writeFileSync(dest + '/burned.json', JSON.stringify(scenario.report.burned));
   finish(0);
 }
 if (args[0] === 'exec' && args[2] === 'sha256sum') {
@@ -144,6 +148,11 @@ finish(98, '', 'unexpected fake docker command: ' + args.join(' '));
     // helper file (an unconfined device's service names none).
     const home = join(sandbox, 'neuralis-home');
     const configHome = join(sandbox, 'config');
+    const recordPath = join(home, 'app', 'config', 'packages.lock.json');
+    if (scenario.record !== undefined) {
+      mkdirSync(dirname(recordPath), { recursive: true });
+      writeFileSync(recordPath, JSON.stringify(scenario.record));
+    }
     if (scenario.hostPlane) {
       const helperPath = join(sandbox, 'nrs-sandboxer');
       writeFileSync(helperPath, scenario.hostPlane.installedContent);
@@ -207,12 +216,10 @@ process.exit(code);
     };
     const commands = readLog(logPath);
     const setupCommands = readLog(setupLogPath);
-    let exportedLock: string | null = null;
-    let exportedSha: string | null = null;
+    let recordAfter: unknown = null;
     try {
-      exportedLock = readFileSync(join(home, 'build', 'pnpm-lock.yaml'), 'utf8');
-      exportedSha = readFileSync(join(home, 'build', 'tracked-lock.sha256'), 'utf8');
-    } catch { /* nothing exported */ }
+      recordAfter = JSON.parse(readFileSync(recordPath, 'utf8'));
+    } catch { /* no record */ }
 
     for (const command of commands) {
       assert.notDeepEqual(command, ['volume', 'prune', '--all']);
@@ -223,7 +230,7 @@ process.exit(code);
       }
     }
 
-    return { ...result, commands, setupCommands, exportedLock, exportedSha };
+    return { ...result, commands, setupCommands, recordAfter };
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
@@ -270,12 +277,12 @@ describe('neuralis:rebuild — the installed arm says what it builds', () => {
     expect(composeAppImage(null)).toEqual({ image: null, builds: false });
   });
 
-  it('an install folder with operator packages names its derived image; with none, says there is nothing to build', () => {
+  it('an install folder whose record pins a package names its derived image; with none, says there is nothing to burn', () => {
     const derived = runScenario({ installedTree: true, composeText: app('neuralis-neuralis:0.2.0-0123456789ab', true) }, ['--no-prune', '--no-sidecar']);
     assert.equal(derived.status, 0, derived.stdout + derived.stderr);
     assert.match(derived.stdout, /app image {6}: .*neuralis-neuralis:0\.2\.0-0123456789ab.*derived image/);
     const plain = runScenario({ installedTree: true, composeText: app('neuralisapp/neuralis:0.2.0', false) }, ['--no-prune', '--no-sidecar']);
-    assert.match(plain.stdout, /app image {6}: .*neuralisapp\/neuralis:0\.2\.0.*nothing to build/);
+    assert.match(plain.stdout, /app image {6}: .*neuralisapp\/neuralis:0\.2\.0.*nothing to burn/);
     assert.deepEqual(plain.commands.filter((c) => c[0] === 'compose' && c[1] === 'up'), [['compose', 'up', '-d', '--build', '-V']]);
   });
 });
@@ -287,23 +294,151 @@ describe('neuralis:rebuild — the build report after a green build', () => {
     }, ['--no-prune', '--no-sidecar']);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /UI module refused: .*@acme\/probe.* \(react-major\)/);
-    assert.equal(result.exportedLock, null);
+    assert.equal(result.recordAfter, null);
   });
 
-  it('keeps the local packages\' build lock (and the tracked-lock hash) in <NEURALIS_HOME>/build/', () => {
-    const result = runScenario({
-      report: { uiCompat: { checked: 1, refused: [] }, lock: 'lockfileVersion: 9.0\n', trackedSha: 'a'.repeat(64) },
-    }, ['--no-prune', '--no-sidecar']);
+  it('moves the burned rows of the install record to `image` after a green build, and prints the burn plan before Docker', () => {
+    const row = (name: string, state: string, extra: Record<string, unknown> = {}) => ({
+      name, kind: 'code', scope: { level: 'platform' }, source: { source: 'npm', package: name }, origin: 'npm', approvedAt: '2026-11-24T00:00:00.000Z', approvedBy: 'owner', state, ...extra,
+    });
+    const SRI = `sha512-${Buffer.alloc(64, 1).toString('base64')}`;
+    const record = { version: 3, packages: [
+      row('@acme/new', 'installed', { pin: { integrity: SRI, version: '1.0.0' }, contentHash: 'a'.repeat(64), dir: 'npm/@acme/new/1.0.0' }),
+      row('@acme/ops', 'image-pending', { pin: { version: '2.0.0' }, approvedBy: 'operator' }),
+      row('@acme/gone', 'image-removed', { pin: { integrity: SRI }, contentHash: 'a'.repeat(64) }),
+    ] };
+    const burned = { burned: [
+      { name: '@acme/new', version: '1.0.0', integrity: SRI, contentHash: 'b'.repeat(64) },
+      { name: '@acme/ops', version: '2.0.0', integrity: SRI, contentHash: 'c'.repeat(64) },
+    ] };
+    const result = runScenario({ record, report: { uiCompat: { checked: 1, refused: [] }, burned } }, ['--no-prune', '--no-sidecar']);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.equal(result.exportedLock, 'lockfileVersion: 9.0\n');
-    assert.equal(result.exportedSha, `${'a'.repeat(64)}\n`);
-    assert.match(result.stdout, /1 checked, none refused/);
+    assert.match(result.stdout, /burn: 1 enterprise package \(neuralis\/package\.json\), 0 private-registry, 0 install-script · 1 package run from packages\/cache \(not burned\)/);
+    assert.match(result.stdout, /burned {9}: .*@acme\/ops@2\.0\.0/);
+    assert.match(result.stdout, /stays out {6}: .*@acme\/gone.*removed/);
+    assert.ok(result.stdout.indexOf('burn: ') < result.stdout.indexOf('install record   :'), 'the plan prints before the build report');
+    const after = (result.recordAfter as { packages: Array<Record<string, unknown>> }).packages;
+    assert.deepEqual(after.map((r) => [r.name, r.state]), [['@acme/new', 'image'], ['@acme/ops', 'image']]);
+    // No stored tree in <home>/packages/cache: the image copy's hash is the record's now.
+    assert.equal(after[0]!.contentHash, 'b'.repeat(64));
+    assert.deepEqual(after[1]!.pin, { version: '2.0.0', integrity: SRI });
+    assert.equal(after[1]!.approvedBy, 'operator');
+    assert.match(result.stdout, /@acme\/gone: removed — out of the image, its row deleted/);
+  });
+});
+
+describe('applyBurnTransition — the record by what the image carries', () => {
+  const SRI = `sha512-${Buffer.alloc(64, 1).toString('base64')}`;
+  const OTHER = `sha512-${Buffer.alloc(64, 2).toString('base64')}`;
+  const row = (name: string, state: string, extra: Record<string, unknown> = {}) => ({
+    name, kind: 'code', scope: { level: 'platform' }, source: { source: 'npm', package: name }, origin: 'npm', approvedAt: '2026-11-24T00:00:00.000Z', approvedBy: 'owner', state,
+    ...(state === 'image-pending' ? {} : { pin: { integrity: SRI }, contentHash: 'a'.repeat(64) }),
+    ...(state === 'installed' || state === 'linked' ? { dir: `npm/${name}/1.0.0` } : {}), ...extra,
+  });
+  /** A v3 record; `stored`: the rows whose store folder holds their tree (each gets its `dir`). */
+  function homeWith(packages: Array<Record<string, unknown>>, stored: string[] = []): string {
+    const home = mkdtempSync(join(tmpdir(), 'neuralis-transition-'));
+    mkdirSync(join(home, 'app', 'config'), { recursive: true });
+    const rows = packages.map((r) => (stored.includes(r.name as string) ? { ...r, dir: `npm/${r.name as string}/1.0.0` } : r));
+    writeFileSync(join(home, 'app', 'config', 'packages.lock.json'), JSON.stringify({ version: 3, packages: rows }));
+    for (const name of stored) {
+      mkdirSync(join(home, 'packages', 'cache', 'npm', ...name.split('/'), '1.0.0'), { recursive: true });
+      writeFileSync(join(home, 'packages', 'cache', 'npm', ...name.split('/'), '1.0.0', 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+    }
+    return home;
+  }
+  const read = (home: string) => (JSON.parse(readFileSync(join(home, 'app', 'config', 'packages.lock.json'), 'utf8')) as { packages: Array<Record<string, unknown>> }).packages;
+
+  it('other bytes than the pin, or an image row the image lacks, is named and left as it was; a row that runs from its store folder, linked and refused rows are never touched', () => {
+    const home = homeWith([
+      row('@acme/drift', 'image-stale'),
+      row('@acme/missing', 'installed'),
+      { ...row('@acme/dev', 'linked'), source: { source: 'path', path: '/w/dev' }, origin: 'local', dir: 'local/@acme/dev/1.0.0', pin: undefined },
+      row('@acme/lost', 'image'),
+      row('@acme/no', 'refused', { reason: 'bad' }),
+    ], ['@acme/drift']);
+    try {
+      const moved = applyBurnTransition(home, [{ name: '@acme/drift', version: '1.0.0', integrity: OTHER, contentHash: 'b'.repeat(64) }]);
+      expect(moved.ok).toBe(false);
+      expect(moved.lines).toEqual([
+        '@acme/drift: the image carries other bytes than the record pins — unchanged (image-stale)',
+        '@acme/lost: image, but the image does not carry it — unchanged',
+      ]);
+      expect(read(home).map((r) => [r.name, r.state]).sort()).toEqual([['@acme/dev', 'linked'], ['@acme/drift', 'image-stale'], ['@acme/lost', 'image'], ['@acme/missing', 'installed'], ['@acme/no', 'refused']]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
-  it('control: a container without a report is a warning, never a failed rebuild', () => {
-    const result = runScenario({ hostPlane: { imageSha: 'b'.repeat(64), installedContent: 'x' } }, ['--no-prune', '--no-sidecar']);
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /build report\s+: not readable/);
+  it('a row burned from its stored tree keeps that tree\'s hash; a registry row with no stored tree takes the image copy\'s', () => {
+    const home = homeWith([row('@acme/a', 'installed'), row('@acme/b', 'image-stale')], ['@acme/a']);
+    try {
+      const burned = [{ name: '@acme/a', version: '1.0.0', contentHash: 'a'.repeat(64), fromTree: true }, { name: '@acme/b', version: '1.0.0', integrity: SRI, contentHash: 'c'.repeat(64) }];
+      expect(applyBurnTransition(home, burned).ok).toBe(true);
+      expect(read(home).map((r) => [r.name, r.state, r.contentHash])).toEqual([['@acme/a', 'image', 'a'.repeat(64)], ['@acme/b', 'image', 'c'.repeat(64)]]);
+      // A second run moves nothing more.
+      expect(applyBurnTransition(home, burned).lines).toEqual(['2 burned row(s) already image']);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a removed image row: its bytes already gone — the burn takes the other row by its pin, and the move deletes the removed row', async () => {
+    const { burnContextFiles } = await import('../setup/compose.mts');
+    const home = homeWith([row('@acme/gone', 'image-removed'), row('@acme/keep', 'image', { pin: { integrity: SRI, version: '1.0.0' } })]);
+    try {
+      const { plan, problems } = planBurn(home);
+      expect(problems).toEqual([]);
+      expect(plan.dependencies).toEqual({ '@acme/keep': '1.0.0' });
+      expect(plan.skipped).toEqual([{ name: '@acme/gone', reason: 'removed — this rebuild leaves it out of the image' }]);
+      const context = burnContextFiles(plan);
+      expect(Object.keys(JSON.parse(context['burn.json']!).dependencies)).toEqual(['@acme/keep']);
+      const moved = applyBurnTransition(home, [{ name: '@acme/keep', version: '1.0.0', integrity: SRI, contentHash: 'c'.repeat(64) }]);
+      expect(moved).toEqual({ ok: true, stale: false, lines: ['@acme/gone: removed — out of the image, its row deleted'] });
+      expect(read(home).map((r) => [r.name, r.state, r.contentHash])).toEqual([['@acme/keep', 'image', 'c'.repeat(64)]]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a record the running host writes between the read and the rename is kept as the host wrote it — stale, named, nothing booked', async () => {
+    const hostWrite = JSON.stringify({ version: 3, packages: [row('@acme/a', 'installed'), row('@acme/approved', 'installed')] });
+    vi.resetModules();
+    vi.doMock('../setup/compose.mts', async (importOriginal) => {
+      const real = await importOriginal<typeof import('../setup/compose.mts')>();
+      return {
+        ...real,
+        replaceRecordIfUnchanged: (path: string, readText: string | null, text: string) => {
+          writeFileSync(path, hostWrite); // an approval lands in the same instant
+          return real.replaceRecordIfUnchanged(path, readText, text);
+        },
+      };
+    });
+    const home = homeWith([row('@acme/a', 'installed')]);
+    try {
+      const { applyBurnTransition: guarded } = await import('../rebuild.mts');
+      const moved = guarded(home, [{ name: '@acme/a', version: '1.0.0', integrity: SRI, contentHash: 'c'.repeat(64) }]);
+      expect(moved.ok).toBe(false);
+      expect(moved.stale).toBe(true);
+      expect(moved.lines).toHaveLength(1);
+      expect(moved.lines[0]).toMatch(/^the install record changed while the rebuild read it .*nothing was written over it; run the command again \(`.*rebuild`\)/);
+      expect(readFileSync(join(home, 'app', 'config', 'packages.lock.json'), 'utf8')).toBe(hostWrite);
+      expect(readdirSync(join(home, 'app', 'config'))).toEqual(['packages.lock.json']);
+    } finally {
+      vi.doUnmock('../setup/compose.mts');
+      vi.resetModules();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('control: no record, nothing to move and nothing written', () => {
+    const home = mkdtempSync(join(tmpdir(), 'neuralis-transition-'));
+    try {
+      expect(applyBurnTransition(home, [])).toEqual({ ok: true, stale: false, lines: [] });
+      expect(existsSync(join(home, 'app'))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

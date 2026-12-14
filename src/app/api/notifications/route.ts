@@ -91,10 +91,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   const verdicts = new Map<string, Promise<EventReadVerdict>>();
   const judge = (row: NotificationView): Promise<EventReadVerdict> => {
-    const key = `${row.type}\u0000${row.subjectId}`;
+    const key = `${row.type}\u0000${row.subjectId}\u0000${row.publisher ?? ''}`;
     let verdict = verdicts.get(key);
     if (!verdict) {
-      const resolved = events.declarationOf(row.type);
+      const resolved = events.declarationOf(row.type, row.publisher);
       if (!resolved) {
         verdict = Promise.resolve<EventReadVerdict>('indeterminate');
       } else {
@@ -107,6 +107,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
           projectId: session.projectId,
           time: row.at,
           data: {},
+          ...(row.publisher !== undefined ? { publisher: row.publisher } : {}),
         };
         verdict = mayReadEvent(events, event, resolved.declaration, resolved.packageId, session, project);
       }
@@ -119,7 +120,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const deniedUnread: string[] = [];
   for (const row of rows) {
     const verdict = await judge(row);
-    if (verdict === 'visible') visible.push(row);
+    // `publisher` names a runner level (a user id): routing data, never served.
+    if (verdict === 'visible') { const { publisher: _publisher, ...served } = row; visible.push(served); }
     else if (verdict === 'denied' && !row.read) deniedUnread.push(row.id);
   }
   if (deniedUnread.length > 0) {

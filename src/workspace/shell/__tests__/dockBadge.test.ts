@@ -60,7 +60,8 @@ vi.mock('../../realtime/eventHub', () => ({
 
 import { DockItemButton, type DockItem } from '../Dock';
 import { NOTIFICATION_TONE, ProjectUnreadCount, badgeLabel } from '../DockBadge';
-import { NotificationRowButton, openNotificationRow, popoverPosition, relativeTime } from '../NotificationPopover';
+import { NotificationRowButton, popoverPosition, relativeTime } from '../NotificationPopover';
+import { openNotificationRow } from '../../notifications/notificationsClient';
 import { appIdentity } from '../InboxPanel';
 import { prefChoice, withPrefChoice } from '../NotificationPrefs';
 import { registerWidget } from '../../widgets/registry';
@@ -241,6 +242,29 @@ describe('opening a row', () => {
     expect(openNotificationRow(row('1', { nav: undefined }))).toBe(false);
     expect(openNotificationRow(row('1', { nav: { widgetType: 'unknown-widget' } }))).toBe(false);
     expect(openWidget).not.toHaveBeenCalled();
+  });
+
+  it('an `open` frame for THIS project reads the row back through the gated list and opens it; another project, or a foreign widget, opens nothing', async () => {
+    registerWidget(calendar);
+    const openWidget = vi.fn((_params: unknown) => 'w1');
+    ws.state.openWidget = openWidget;
+    const flushAll = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
+    const release = retainNotifications('p1');
+    const sub = hub.subs.find((x) => x.channel === 'notifications')!;
+    fetchRows = [row('mine', { nav: { widgetType: 'calendar' } }), row('foreign', { packageId: '@neuralis/brain-core', nav: { widgetType: 'calendar' } })];
+    const frame = (projectId: string, id: string) => ({ projectId, unread: { total: 1, byDock: {} }, open: { id } });
+    sub.onEvent('counts', frame('p2', 'mine'));
+    await flushAll();
+    expect(openWidget).not.toHaveBeenCalled();
+    sub.onEvent('counts', frame('p1', 'foreign'));
+    await flushAll();
+    expect(openWidget).not.toHaveBeenCalled();
+    sub.onEvent('counts', frame('p1', 'mine'));
+    await flushAll();
+    expect(openWidget).toHaveBeenCalledTimes(1);
+    const urls = (fetch as unknown as { mock: { calls: Array<[string]> } }).mock.calls.map(([url]) => url);
+    expect(urls.filter((u) => u.startsWith('/api/notifications?'))).toEqual(['/api/notifications?limit=5', '/api/notifications?limit=5']);
+    release();
   });
 
   it('with no agent selected it opens beside the first one', () => {

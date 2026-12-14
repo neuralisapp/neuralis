@@ -5,11 +5,9 @@
  * Commands:
  *   add <host-path> [--slug <name>] [--project <id>]    standard data source
  *   add <host-path> --neuralis [--with-docker]          /neuralis overlay
- *   add <host-path> --pkg <package-name>                package folder bound onto node_modules/<name>
  *   list [--project <id>]                               (every project without it)
  *   remove <slug> [--project <id>]                      (checks every project without it)
  *   remove --neuralis                                   remove /neuralis overlay
- *   remove --pkg <package-name>                         remove that package bind
  *
  * INFRASTRUCTURE-ONLY. This script registers the host↔container plumbing for a
  * path; it does NOT create source-config JSON. The user attaches the source
@@ -35,8 +33,9 @@
  *
  * On an image-only folder this runs in a one-shot container of the image: the
  * host path is checked by the Docker daemon (a read-only bind of it), never by
- * this container's own filesystem, and `--pkg` / `--neuralis` refuse — the
- * folder runs the published image as it is.
+ * this container's own filesystem, and `--neuralis` refuses — the folder runs
+ * the published image as it is. A package folder joins the host with
+ * `neuralis package install <folder>`; `--pkg` refuses by name and says so.
  */
 
 import { readFile, writeFile, access, readdir, unlink } from 'node:fs/promises';
@@ -44,15 +43,8 @@ import { spawnSync } from 'node:child_process';
 import { readImageTag, resolveNeuralisHome } from '@neuralis/package-system/paths';
 import { CliExit, HOST_IMAGE, type CliContext } from './cli/registry.mts';
 import { installLayout, spell } from './cli/spelling.mts';
-import {
-  insertVolumeLines,
-  packageBindHostPath,
-  packageBindLines,
-  packageBindTarget,
-  removePackageBind,
-} from './mount/packageBind.mts';
 import { listExistingProjects } from './setup/records.mts';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, resolve, join, dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
@@ -135,14 +127,6 @@ async function loadOverride(installDir: string): Promise<string> {
   } catch {
     return OVERRIDE_TEMPLATE;
   }
-}
-
-/** The host manifest's dependency names — a package bind only loads a package the host depends on. */
-async function hostDependencyNames(installDir: string): Promise<Set<string>> {
-  const manifest = JSON.parse(await readFile(join(installDir, 'package.json'), 'utf-8')) as {
-    dependencies?: Record<string, string>;
-  };
-  return new Set(Object.keys(manifest.dependencies ?? {}));
 }
 
 /** Count real list entries (volume binds + env vars); comment lines excluded. */
@@ -448,112 +432,6 @@ async function removeNeuralisOverlay(installDir: string): Promise<void> {
   console.log(`${ok} /neuralis overlay removed from docker-compose.override.yml`);
 }
 
-// ── Package folder dev mount ──
-//
-// `--pkg <name>` binds a host folder onto `/neuralis/node_modules/<name>` — the
-// path the image installs that package at — and masks the folder's OWN
-// `node_modules/` with an anonymous volume, so the running process finds the
-// folder exactly as it found the installed copy: one discovery path, ONE
-// kernel and ONE React by the normal parent walk (CJS and ESM alike). The
-// mechanism lives in `scripts/mount/packageBind.mts`. Discovery still requires the package in the
-// host deps: `pnpm neuralis:pkg add` is the separate, explicit trust act.
-//
-// It ALSO writes a `/mounts/<slug>` bind of the same folder with the
-// `NEURALIS_MOUNT_<slug>` / `NEURALIS_MOUNT_HOST_<SLUG>` pair, exactly like a
-// data mount: without the pair `LocalDiskConnector.deriveHostRootFromOsMounts`
-// cannot translate a source rooted at the folder back to a host path, so anyone
-// attaching a source there has to hand-type `hostRoot`, and a wrong one persists
-// silently (a `config.hostRoot` wins over every derivation, nothing validates
-// it). `--pkg` says "this folder IS that package", the pair says "this container
-// path came from that host path", and a dev-mounted package wants both.
-
-async function addUserPackageMount(installDir: string, hostPath: string, packageName: string): Promise<void> {
-  let content = await loadOverride(installDir);
-
-  const slug = slugify(packageName.replace(/^@/, '').replace(/\//g, '-'));
-  if (content.includes(`:/mounts/${slug}`) || packageBindHostPath(content, packageName) !== null) {
-    console.log(`${warn} A mount already exists for ${packageName} (/mounts/${slug} or ${packageBindTarget(packageName)}). Remove it first.`);
-    return;
-  }
-
-  // The mask is an anonymous volume INSIDE the bind: Docker creates a missing
-  // mountpoint as root in the operator's own folder, so create it here first.
-  ensureMaskMountpoint(hostPath);
-  // The data-plane bind first, then the package bind + its node_modules mask.
-  const inserted = insertVolumeLines(content, [`      - ${hostPath}:/mounts/${slug}`, ...packageBindLines(hostPath, packageName)]);
-  if (inserted === null) {
-    console.log(`${fail} Could not find # neuralis-mount-marker in docker-compose.override.yml`);
-    return;
-  }
-  content = inserted;
-
-  // Host pair — same names and same derivation as addDockerMount, so `list`,
-  // `remove` and discoverOsMounts all see one consistent mount table.
-  const slugUpper = slug.toUpperCase().replace(/-/g, '_');
-  if (!new RegExp(`^\\s*- NEURALIS_MOUNT_${slug}=`, 'm').test(content)) {
-    const envPairLine =
-      `      - NEURALIS_MOUNT_${slug}=/mounts/${slug}\n` +
-      `      - NEURALIS_MOUNT_HOST_${slugUpper}=${hostPath}\n`;
-    const pairMarker = /^(\s*# neuralis-env-mount-marker:.*\n(?:\s*#.*\n)*)/m;
-    const pairMatch = content.match(pairMarker);
-    if (pairMatch) {
-      content = content.replace(pairMatch[0], `${pairMatch[0]}${envPairLine}`);
-    } else {
-      console.log(`${warn} Could not find # neuralis-env-mount-marker for the host pair.`);
-      console.log(`  Add manually:\n${envPairLine}`);
-    }
-  }
-
-  await persistOverride(installDir, content);
-  console.log(`${ok} Package folder mount configured`);
-  console.log('');
-  console.log(`  Host path:    ${c.cyan}${hostPath}${c.reset}`);
-  console.log(`  Package at:   ${c.cyan}${packageBindTarget(packageName)}${c.reset} ${c.dim}(its own node_modules masked — the image's kernel and React serve it)${c.reset}`);
-  console.log(`  Source mount: ${c.cyan}/mounts/${slug}${c.reset} ${c.dim}+ NEURALIS_MOUNT_${slug} / NEURALIS_MOUNT_HOST_${slugUpper} — a source rooted here derives its hostRoot${c.reset}`);
-  console.log('');
-  if ((await hostDependencyNames(installDir)).has(packageName)) {
-    console.log(`${ok} ${packageName} is a host dependency — the restart loads it from this folder.`);
-  } else {
-    console.log(`${warn} This is container plumbing only — the package is NOT discovered until it`);
-    console.log(`  is registered in the host dependencies (the admin trust act):`);
-    console.log(`  ${c.bold}${spell(`pkg add ${packageName} --path ${hostPath}`)}${c.reset}`);
-  }
-  console.log('');
-  console.log(`${c.cyan}Restart the container to apply:${c.reset}`);
-  console.log(`  ${c.bold}docker compose up -d neuralis${c.reset}`);
-}
-
-async function removeUserPackageMount(installDir: string, packageName: string): Promise<void> {
-  const content = await loadOverride(installDir);
-  const next = removeUserPackageMountLines(content, packageName);
-  if (next === content) {
-    console.log(`${warn} No package mount for "${packageName}" in docker-compose.override.yml.`);
-    return;
-  }
-  await persistOverride(installDir, next);
-  console.log(`${ok} Removed the package mount of "${packageName}" from docker-compose.override.yml`);
-  console.log(`  ${c.dim}If the package is registered in dependencies, also run:${c.reset} ${c.bold}${spell(`pkg remove ${packageName}`)}${c.reset}`);
-}
-
-/** The operator-owned `node_modules/` the mask mounts over (never left for Docker to create as root). */
-function ensureMaskMountpoint(hostPath: string): void {
-  try {
-    mkdirSync(join(hostPath, 'node_modules'), { recursive: true });
-  } catch {
-    console.log(`${warn} Could not create ${join(hostPath, 'node_modules')} — Docker will create it (as root) on the next start.`);
-  }
-}
-
-/** The override text without `packageName`'s package bind, its `/mounts/<slug>` bind and host pair. */
-function removeUserPackageMountLines(content: string, packageName: string): string {
-  const slug = slugify(packageName.replace(/^@/, '').replace(/\//g, '-'));
-  const slugUpper = slug.toUpperCase().replace(/-/g, '_');
-  return removePackageBind(content, packageName)
-    .replace(new RegExp(`^\\s*- .+:/mounts/${slug}\\s*\\n`, 'm'), '')
-    .replace(new RegExp(`^\\s*- NEURALIS_MOUNT_${slug}=.*\\n`, 'm'), '')
-    .replace(new RegExp(`^\\s*- NEURALIS_MOUNT_HOST_${slugUpper}=.*\\n`, 'm'), '');
-}
-
 // ── Interactive TUI Directory Browser ─────────────────────────────
 
 type DirEntry = { name: string; hidden: boolean };
@@ -765,15 +643,13 @@ async function promptInput(prompt: string, defaultValue: string): Promise<string
 }
 
 /** Bare `add` mode picker. Returns the chosen mount kind, or null on cancel. */
-async function promptMode(): Promise<'data' | 'neuralis' | 'pkg' | null> {
+async function promptMode(): Promise<'data' | 'neuralis' | null> {
   console.log(`${c.bold}What do you want to mount?${c.reset}`);
   console.log(`  ${c.cyan}1${c.reset}) Data folder   ${c.dim}— a host directory as a \`<slug>://\` source${c.reset}`);
   console.log(`  ${c.cyan}2${c.reset}) Neuralis tree ${c.dim}— overlay the host neuralis/ onto /neuralis (live source)${c.reset}`);
-  console.log(`  ${c.cyan}3${c.reset}) User package  ${c.dim}— a host folder bound onto node_modules/<name>${c.reset}`);
-  const choice = await promptInput('Choose 1-3', '1');
+  const choice = await promptInput('Choose 1-2', '1');
   if (choice === '1') return 'data';
   if (choice === '2') return 'neuralis';
-  if (choice === '3') return 'pkg';
   console.log(`${warn} Unknown choice "${choice}".`);
   return null;
 }
@@ -921,7 +797,6 @@ function assertHostDirectory(installDir: string, absPath: string): void {
   throw new CliExit(1, `Path "${absPath}" does not exist on the host, or Docker cannot bind it.`, [probe.error?.message ?? probe.stderr.trim().split('\n').at(-1) ?? `docker run exited ${probe.status}`]);
 }
 
-/** `--pkg` / `--neuralis` on an image-only folder. */
 /** The desktop app runs on the machine itself: there is no container to bind a folder into. */
 function nativeMountRefusal(): CliExit {
   return new CliExit(1, '"mount" does not apply to the desktop app: there is no container to bind a folder into', [
@@ -930,10 +805,18 @@ function nativeMountRefusal(): CliExit {
   ]);
 }
 
-function imageOnlyRefusal(flag: '--pkg' | '--neuralis'): CliExit {
+/** `--neuralis` on an image-only folder. */
+function imageOnlyRefusal(flag: '--neuralis'): CliExit {
   return new CliExit(1, `${flag} does not apply to an image-only install folder`, [
-    'It runs the published image as it is: there is no package or source tree to bind into it.',
-    'Packages for this kind of install arrive with `neuralis package install` in a later release.',
+    'It runs the published image as it is: there is no source tree to bind into it.',
+  ]);
+}
+
+/** `--pkg` is gone: a package folder is installed, never bound into the container. */
+function packageMountRefusal(): CliExit {
+  return new CliExit(1, '"mount --pkg" is gone: a package folder joins the host with `neuralis package install <folder>` (@neuralis/cli)', [
+    'The install copies the folder into the host\'s package home, a person who holds platform.packages.approve approves it,',
+    'and the host restarts itself; `neuralis package update <name>` takes the folder\'s new state.',
   ]);
 }
 
@@ -954,11 +837,9 @@ ${c.bold}Usage:${c.reset}
   ${spell('mount add')}                                  interactive mode picker
   ${spell('mount add [<host-path>] [--slug <name>]')}    data folder mount
   pnpm neuralis:mount add <host-path> --neuralis [--with-docker] ${c.dim}(development checkout)${c.reset}
-  ${spell('mount add <host-path> --pkg <package-name>')}
   ${spell('mount list [--project <id>]')}
   ${spell('mount remove <slug> [--project <id>]')}
   pnpm neuralis:mount remove --neuralis ${c.dim}(development checkout)${c.reset}
-  ${spell('mount remove --pkg <package-name>')}
 
 ${c.bold}Options:${c.reset}
   --slug <name>     Mount slug for the standard data-source flow
@@ -974,21 +855,15 @@ ${c.bold}Options:${c.reset}
                     the runtime can flag the elevated capability. The
                     Docker socket is already bind-mounted by default for
                     machine-core.
-  --pkg <name>      Bind a host package folder onto /neuralis/node_modules/<name>
-                    (its own node_modules masked), so the runtime finds it
-                    exactly like the installed copy; also /mounts/<slug> for
-                    attaching it as a source.
 
 ${c.bold}Examples:${c.reset}
   pnpm neuralis:mount add /home/user/projects/Neuralis/neuralis --neuralis
   pnpm neuralis:mount add /home/user/projects/Neuralis/neuralis --neuralis --with-docker
-  ${spell('mount add /home/user/my-package --pkg @acme/widgets')}
   ${spell('mount add /home/user/my-app --slug myapp')}
   ${spell('mount add /home/user/docs --slug docs')}
   ${spell('mount list')}
   ${spell('mount remove myapp')}
   pnpm neuralis:mount remove --neuralis
-  ${spell('mount remove --pkg @acme/widgets')}
 `);
     return 0;
   }
@@ -1011,18 +886,17 @@ ${c.bold}Examples:${c.reset}
         allowPositionals: true,
       });
 
-      if (values.neuralis && (values.pkg || values.slug)) throw new CliExit(1, '--neuralis cannot be combined with --pkg or --slug.');
+      if (values.pkg !== undefined) throw packageMountRefusal();
+      if (values.neuralis && values.slug) throw new CliExit(1, '--neuralis cannot be combined with --slug.');
       const onImage = installLayout(installDir, ctx.packageDir) === 'image';
-      if (onImage && values.pkg) throw imageOnlyRefusal('--pkg');
       if (onImage && values.neuralis) throw imageOnlyRefusal('--neuralis');
       // The container sees none of the host's folders to browse.
       if (onImage && !positionals[0]) throw new CliExit(1, `Name the host folder: ${spell('mount add <host-path>')}`);
 
       // Resolve the mount kind. Explicit flags win; a truly bare `add`
       // (no positional, no mode flag) opens the interactive mode picker.
-      let mode: 'data' | 'neuralis' | 'pkg';
+      let mode: 'data' | 'neuralis';
       if (values.neuralis) mode = 'neuralis';
-      else if (values.pkg) mode = 'pkg';
       else if (positionals[0]) mode = 'data';
       else {
         const picked = await promptMode();
@@ -1039,25 +913,6 @@ ${c.bold}Examples:${c.reset}
         const absPath = resolve(ctx.cwd, hostPath);
         assertDirectory(absPath);
         await addNeuralisOverlay(installDir, absPath, !!values['with-docker']);
-        break;
-      }
-
-      if (mode === 'pkg') {
-        const packageName = values.pkg || (await promptInput('Package name (e.g. @acme/widgets)', ''));
-        if (!packageName) throw new CliExit(1, 'A package name is required for a user-package mount.');
-        let hostPath = positionals[0];
-        if (!hostPath) {
-          const selected = await interactiveBrowse('/');
-          if (!selected) {
-            console.log(`${warn} Cancelled.`);
-            return 0;
-          }
-          hostPath = selected;
-          console.log(`${ok} Selected: ${c.cyan}${hostPath}${c.reset}`);
-        }
-        const absPath = resolve(ctx.cwd, hostPath);
-        assertDirectory(absPath);
-        await addUserPackageMount(installDir, absPath, packageName);
         break;
       }
 
@@ -1107,10 +962,7 @@ ${c.bold}Examples:${c.reset}
         await removeNeuralisOverlay(installDir);
         break;
       }
-      if (values.pkg) {
-        await removeUserPackageMount(installDir, values.pkg);
-        break;
-      }
+      if (values.pkg !== undefined) throw packageMountRefusal();
 
       const slug = positionals[0];
       if (!slug) throw new CliExit(1, `Missing slug. Usage: ${spell('mount remove <slug>')}`);

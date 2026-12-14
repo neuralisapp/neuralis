@@ -1,12 +1,11 @@
 /**
  * Shared host-side project-package governance — the SINGLE source of truth for
  * rescanning a project's packages, clearing its package caches, listing its
- * packages, pinning a package's trust, building a WASM package and attaching
- * a package's access feature.
+ * packages, pinning a package's trust and attaching a package's access feature.
  *
  * Two doors call each body:
  *   1. The host Next routes (cookie session): `POST /api/packages/rescan` and
- *      `/api/projects/:id/packages[/:package/{trust,build,access-feature}]`.
+ *      `/api/projects/:id/packages[/:package/{trust,access-feature}]`.
  *   2. The admin package's `hostPorts.packageMaintenance` methods — its
  *      dashboard buttons, the `manage-cache-and-rescan` skill, an agent's
  *      session and the CLI reach them through the admin routes.
@@ -20,9 +19,9 @@
  */
 
 import { collectAllFeatures, frontmatterText } from '@neuralis/package-system';
-import { canAccessScope, parsePackageInstanceId } from '@neuralis/package-system/contracts';
-import type { InviteLinkProvenance, PackageTrust, ProjectPackageBuildResult, ProjectPackageRow } from '@neuralis/package-system/contracts';
-import { buildWasmPackage, hasSourceCode, hasWasmToolchain } from '@neuralis/package-system/runtime/wasm-build';
+import { parsePackageInstanceId, pendingAppCalls } from '@neuralis/package-system/contracts';
+import { canReachPackageOwner } from './installedRoots';
+import type { InviteLinkProvenance, PackageTrust, ProjectPackageRow } from '@neuralis/package-system/contracts';
 import { getPackageRuntimeManager, type PackageLoadError } from './PackageRuntimeManager';
 import {
   ensureProjectPackagesLoaded,
@@ -36,7 +35,9 @@ import {
 import { getCommunityPackageRegistry, getCommunityPackageRuntime } from './runtime';
 import { loadReadHiddenView, loadVisibleDisabledPackageIds } from './packageReadFloor';
 import { applyReadFloor, isManifestReadHidden } from '@neuralis/package-system/access';
-import { BUILTIN_PACKAGE_IDS, resolveGuestPdkPath } from '../host/builtinSlots';
+import { BUILTIN_PACKAGE_IDS, hostedNames, isHostedName } from '../host/builtinSlots';
+import { hostPackageReaches } from './packageRecords';
+import { hostedCallerLevel, isHostedUnreached } from './packageVisibility';
 import { getLogger } from '../logging/setup';
 import { setPackageAccessFeature as storeAccessFeature, setPackageTrust as storeTrust } from '../store/ProjectStore';
 import { writeAuditLog } from '../store/AuditStore';
@@ -76,14 +77,14 @@ export class PackageManageForbiddenError extends Error {
  * reach, a 400 for a value the operation does not take).
  */
 export class PackageOpRefusal extends Error {
-  constructor(readonly status: 400 | 404, readonly code: string, message: string) {
+  constructor(readonly status: 400 | 404 | 409, readonly code: string, message: string) {
     super(message);
     this.name = 'PackageOpRefusal';
   }
 }
 
 /** Re-derive `canManagePackages` FRESH from the project store (FIX-2 floor). */
-async function assertCanManagePackages(userId: string, projectId: string): Promise<ProjectAccessContext> {
+export async function assertCanManagePackages(userId: string, projectId: string): Promise<ProjectAccessContext> {
   const access = await resolveProjectAccess(userId, projectId);
   if (!access || !canManagePackages(access)) {
     throw new PackageManageForbiddenError();
@@ -92,9 +93,10 @@ async function assertCanManagePackages(userId: string, projectId: string): Promi
 }
 
 /** The call's provenance on an audit row — never an authority. */
-function auditVia(via: InviteLinkProvenance): Record<string, string> {
+export function auditVia(via: InviteLinkProvenance): Record<string, string> {
   if (via.interactive) return { via: 'person' };
-  return via.agentId ? { via: 'agent', agentId: via.agentId } : { via: 'cli' };
+  if (via.agentId) return { via: 'agent', agentId: via.agentId };
+  return { via: via.agentRun ? 'agent' : 'cli' };
 }
 
 /**
@@ -102,9 +104,9 @@ function auditVia(via: InviteLinkProvenance): Record<string, string> {
  * records (never a caller path), and refused like an absent one when its
  * owning scope is out of the caller's WRITE reach.
  */
-async function reachablePackage(access: ProjectAccessContext, projectId: string, packageId: string) {
+export async function reachablePackage(access: ProjectAccessContext, projectId: string, packageId: string) {
   const record = await resolveProjectPackageInstance(projectId, packageId);
-  if (!record?.packageRoot || !canAccessScope(record.ownerScope ?? { kind: 'project' }, access.session, 'write', record.ownerOrigin)) {
+  if (!record?.packageRoot || !canReachPackageOwner(record.packageId, record.ownerScope ?? { kind: 'project' }, access.session, 'write', record.ownerOrigin)) {
     throw new PackageOpRefusal(404, 'package_not_found', `Package "${packageId}" not found in this project.`);
   }
   return record;
@@ -164,6 +166,7 @@ export async function listProjectPackageRows(userId: string, projectId: string):
   const loader = manager.getLoader();
   const trustOverrides = access.project.packageTrust ?? {};
   const featureOverrides = access.project.packageAccessFeature ?? {};
+  const callApprovals = access.project.packageCallApprovals ?? {};
   const rows: ProjectPackageRow[] = [];
   // The read floor: a source package the caller cannot read is absent; one
   // whose `package.json` they cannot read lists under its folder name only.
@@ -174,20 +177,21 @@ export async function listProjectPackageRows(userId: string, projectId: string):
       if (isManifestReadHidden(readHidden, pkg.id)) shownName.set(pkg.id, pkg.name);
     }
   }
-  // Asked once per listing, and only when a row needs a build.
-  let toolchain: boolean | undefined;
-  const buildState = (): 'ready' | 'toolchain-missing' => ((toolchain ??= hasWasmToolchain()) ? 'ready' : 'toolchain-missing');
   const row = (id: string, trust: PackageTrust, slot: ProjectPackageRow['slot'], origin: string): ProjectPackageRow | null => {
-    const definition = registry.getPackage(id);
-    if (!definition) return null;
+    const registered = registry.getPackage(id);
+    if (!registered) return null;
+    // A hosted name lists the caller's own level: its version, description and gate; one no level reaches is no row.
+    const level = hostedCallerLevel(id, { projectId, userId: access.session.userId, agentId: access.session.agentId }, registered);
+    if (isHostedUnreached(level)) return null;
+    const definition = level?.definition ?? registered;
     const status = loader.getStatus(id);
-    const needsBuild = definition.runtime?.type === 'wasm' && status?.status === 'partial' && status.reason === 'build-missing';
     const override = featureOverrides[id];
     const folderName = shownName.get(id);
     const manifestFeature = folderName ? undefined : definition.requires?.accessFeature;
     return {
       id,
       name: folderName ?? (definition.name || id),
+      ...(definition.displayName && !folderName ? { displayName: definition.displayName } : {}),
       ...(definition.version && !folderName ? { version: definition.version } : {}),
       ...(definition.description && !folderName ? { description: definition.description } : {}),
       slot,
@@ -197,23 +201,31 @@ export async function listProjectPackageRows(userId: string, projectId: string):
       ...(definition.runtime?.type && !folderName ? { runtime: definition.runtime.type } : {}),
       status: !status ? 'loading' : status.status === 'partial' ? 'partial' : status.status === 'error' ? 'error' : 'loaded',
       ...(status?.status === 'partial' ? { partialReason: status.reason ?? 'runtime-unavailable' } : {}),
-      ...(needsBuild ? { build: buildState() } : {}),
       ownerScope: manager.getPackageOwnerScope(projectId, id) ?? { kind: 'project' },
       ...(override ? { accessFeature: { feature: override, source: 'override' as const } } : manifestFeature ? { accessFeature: { feature: manifestFeature, source: 'manifest' as const } } : {}),
+      // A runner row's waiting calls are its level's (below).
+      ...(folderName || trust === 'confined' ? {} : trust === 'trusted'
+        ? { pendingCalls: pendingAppCalls(definition.app?.calls, callApprovals[id]) }
+        // Below trusted the load stripped the list: its declared one is what trusting approves.
+        : status?.declaredAppCalls ? { pendingCalls: status.declaredAppCalls } : {}),
     };
   };
   for (const info of listAllActivatedPackages(projectId)) {
     if (info.sourceDisabled) continue; // listed below, behind the source's own read
     const ownerScope = manager.getPackageOwnerScope(projectId, info.packageId) ?? { kind: 'project' as const };
     // A member's or another agent's package is absent, never marked, for a caller outside that scope.
-    if (!canAccessScope(ownerScope, access.session, 'read', manager.getPackageOwnerOrigin(projectId, info.packageId))) continue;
+    if (!canReachPackageOwner(info.packageId, ownerScope, access.session, 'read', manager.getPackageOwnerOrigin(projectId, info.packageId))) continue;
     if (readHidden.hiddenPackageIds.has(info.packageId)) continue;
-    const origin = parsePackageInstanceId(info.packageId)?.originUri ?? info.packageId;
+    // A source's package names its source URI; an installed one is the managed copy (`native`), named by the origin it was installed from.
+    const instance = parsePackageInstanceId(info.packageId);
+    const sourceUri = instance?.kind === 'source' ? instance.originUri : undefined;
+    const origin = instance?.kind === 'installed' ? instance.origin : sourceUri ?? info.packageId;
     const definition = registry.getPackage(info.packageId);
-    const built = row(info.packageId, definition?.access?.trust === 'trusted' ? 'trusted' : 'untrusted', origin.startsWith('packages://') ? 'project' : 'source', origin);
+    const built = row(info.packageId, definition?.access?.trust === 'trusted' ? 'trusted' : 'untrusted', instance?.kind === 'installed' ? 'native' : sourceUri?.startsWith('packages://') ? 'project' : 'source', origin);
     if (!built) continue;
-    const device = built.slot === 'source' ? packageOriginDevice(projectId, origin) : undefined;
+    const device = sourceUri !== undefined && built.slot === 'source' ? packageOriginDevice(projectId, sourceUri) : undefined;
     if (device) built.device = device;
+    if (sourceUri !== undefined && built.slot === 'source' && manager.getPackageOwnerOrigin(projectId, info.packageId)?.plane === 'connector') built.connectorSource = sourceUri.slice(0, sourceUri.indexOf('://'));
     const grants = ownerScope.kind === 'project' && !shownName.has(info.packageId) ? definition?.requires?.defaultRoleGrants : undefined;
     rows.push(grants && Object.keys(grants).length > 0 ? { ...built, defaultRoleGrants: grants } : built);
   }
@@ -240,8 +252,22 @@ export async function listProjectPackageRows(userId: string, projectId: string):
     });
   }
   for (const id of BUILTIN_PACKAGE_IDS) {
+    // A host package whose code rows do not reach this caller is not listed —
+    // another member's own row stays theirs.
+    if (!hostPackageReaches(id, { projectId, userId: access.session.userId, agentId: access.session.agentId })) continue;
     const built = row(id, 'native', 'native', id);
     if (built) rows.push(built);
+  }
+  // A code package of a project, user or agent, where its rows reach this caller;
+  // a level an agent's run approved lists what its frames still wait for, under the id that approves it.
+  const { hostedApprovalLevels } = await import('./packageCallApprovals');
+  for (const id of hostedNames()) {
+    const built = row(id, 'confined', 'native', id);
+    if (!built) continue;
+    const levels = hostedApprovalLevels(projectId, access.session.userId, id, callApprovals);
+    const project = levels.find((level) => level.id === id);
+    if (hostPackageReaches(id, { projectId, userId: access.session.userId, agentId: access.session.agentId })) rows.push(project ? { ...built, pendingCalls: project.pendingCalls } : built);
+    for (const level of levels) if (level !== project) rows.push({ ...built, ...level });
   }
   return rows;
 }
@@ -264,8 +290,11 @@ export async function setProjectPackageTrust(
     throw new PackageOpRefusal(400, 'invalid_trust', 'Trust is "trusted", "untrusted" or null (clear the pin).');
   }
   const record = await reachablePackage(access, projectId, packageId);
-  if (record.definition.access?.trust === 'native') {
-    throw new PackageOpRefusal(400, 'native_trust_locked', 'A native package\'s trust cannot change.');
+  // `confined` is stamped by the host on a runner-hosted row; a project pin
+  // must never restamp it. Read wide until the kernel names the class.
+  const stamped: string | undefined = record.definition.access?.trust;
+  if (stamped === 'native' || stamped === 'confined') {
+    throw new PackageOpRefusal(400, 'native_trust_locked', 'A native or confined package\'s trust cannot change.');
   }
   if (!await storeTrust(projectId, record.packageId, trust)) throw new Error('Failed to persist trust');
   await writeAuditLog({
@@ -283,70 +312,6 @@ export async function setProjectPackageTrust(
     });
     return { trust, reloadFailed: true };
   }
-}
-
-/**
- * Build a WASM project package from its `src/` (`dist/package.wasm`) and
- * reload it. The build output is executable runtime input, so it rides the
- * same floor as a trust change even though no trust moves. The log a person
- * reads names no host path; the failure detail goes to the host log.
- */
-export async function buildProjectPackage(
-  userId: string,
-  projectId: string,
-  packageId: string,
-  via: InviteLinkProvenance,
-): Promise<ProjectPackageBuildResult> {
-  const access = await assertCanManagePackages(userId, projectId);
-  const record = await reachablePackage(access, projectId, packageId);
-  const logger = getLogger().child('package-build');
-  const started = Date.now();
-  if (!hasSourceCode(record.packageRoot!)) {
-    return {
-      ok: false,
-      logs: ['No buildable source found. A WASM package needs at least one of: src/tools/*.ts, src/routes/*.ts, src/lifecycle.ts (the node convention; the old single-entry src/index.ts is no longer supported).'],
-      durationMs: Date.now() - started,
-      error: 'no-source',
-    };
-  }
-  if (!hasWasmToolchain()) {
-    return {
-      ok: false,
-      logs: ['This server has no WASM compiler (extism-js on its PATH), so it builds no package. Install extism-js on this server, or build the package where it is installed (neuralis-build) and put its dist/ beside the package.'],
-      durationMs: Date.now() - started,
-      error: 'toolchain-missing',
-    };
-  }
-  const logs = ['Building WASM package'];
-  let buildError: string | undefined;
-  try {
-    // The host resolves the guest PDK path from its runtime layout (bundling-immune):
-    // wasmBuild's own self-resolution fails inside the Next bundle.
-    await buildWasmPackage(record.packageRoot!, { pdkGuestPath: resolveGuestPdkPath() });
-    logs.push('Build complete');
-  } catch (err) {
-    buildError = err instanceof Error ? err.message : String(err);
-    logger.error('Package build failed', { projectId, packageId: record.packageId, error: buildError });
-    logs.push('Build failed. Check server logs for details.');
-  }
-  const durationMs = Date.now() - started;
-  await writeAuditLog({
-    userId,
-    action: 'package.build',
-    target: `${projectId}/${record.packageId}`,
-    details: { success: !buildError, durationMs, ...(buildError ? { error: buildError } : {}), ...auditVia(via) },
-  });
-  if (buildError) return { ok: false, logs, durationMs, error: 'build-failed' };
-  // The reload moves the package from `partial` (build missing) to `loaded`.
-  try {
-    await getPackageRuntimeManager().reloadProjectPackage(projectId, record.packageId);
-    logs.push('Package reloaded; runtime ready');
-  } catch (err) {
-    logger.warn('Package reload after build failed', { projectId, packageId: record.packageId, error: err instanceof Error ? err.message : String(err) });
-    logs.push('Reload after build failed (reload-failed). Run rescan or check server logs.');
-  }
-  logger.info('Package build completed', { projectId, packageId: record.packageId });
-  return { ok: true, logs, durationMs };
 }
 
 /**
@@ -369,7 +334,11 @@ export async function setProjectPackageAccessFeature(
     throw new PackageOpRefusal(400, 'invalid_feature', 'The feature is a non-empty string, or null to clear it.');
   }
   const feature = typeof featureId === 'string' && featureId.trim().length > 0 ? featureId.trim() : null;
-  if (!BUILTIN_PACKAGE_IDS.has(packageId)) await reachablePackage(access, projectId, packageId);
+  if (!BUILTIN_PACKAGE_IDS.has(packageId) && !isHostedName(packageId)) await reachablePackage(access, projectId, packageId);
+  else if (!hostPackageReaches(packageId, { projectId, userId: access.session.userId, agentId: access.session.agentId })) {
+    // The same answer as a package this project does not have.
+    throw new PackageOpRefusal(404, 'package_not_found', `Package "${packageId}" not found in this project.`);
+  }
   if (feature !== null) {
     const grantable = new Set(collectAllFeatures(getCommunityPackageRegistry().listPackages()));
     for (const existing of Object.values(access.project.packageAccessFeature ?? {})) grantable.add(existing);

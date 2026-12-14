@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 const sweep = vi.fn(async () => 2);
 
 vi.mock('../../notifications/notificationStore', () => ({ removeDeletedUserNotifications: sweep }));
+vi.mock('../../store/credentialStoreInstance', () => ({ getCredentialStore: () => ({ deleteUserCredentials: () => 0 }) }));
 vi.mock('../../packages/PackageAssetScopeAuthority', () => ({
   getPackageAssetScopeAuthority: () => ({ revokeForUser: () => 0 }),
 }));

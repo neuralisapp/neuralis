@@ -164,6 +164,23 @@ describe('loadReadHiddenView — one verdict per request, fail closed', () => {
     expect(await loadPackageReadVerdict({ userId: 'u', role: 'member', priority: 3, rolePriorities: undefined, grantedFeatures: [] }, 'p1', SRC)).toBe('hidden');
   });
 
+  it('a stopped source\'s "Not available" stub (no file at all) reaches the root\'s reader as partial / source-offline; a caller without read sees nothing', async () => {
+    full.value = { ...(full.value as object), surfaces: [], commands: [] };
+    vi.mocked(getCommunityPackageRegistry).mockReturnValue({ listPackages: () => [{ ...definition, skills: [], app: undefined }], getPackage: (id: string) => (id === SRC ? { ...definition, skills: [], app: undefined } : undefined) } as never);
+    vi.mocked(getPackageRuntimeManager).mockReturnValue({
+      getProjectPackageIds: (projectId: string) => new Set(projectId === 'p1' ? [SRC] : []),
+      getPackageOwnerScope: () => undefined, getPackageOwnerOrigin: () => undefined, getPackageManifestId: () => undefined,
+      getLoader: () => ({ getStatus: () => ({ status: 'partial', reason: 'source-offline' }) }),
+    } as never);
+    const reader = { userId: 'u', role: 'owner', priority: 1, rolePriorities: undefined, grantedFeatures: [] };
+    services.get.mockReturnValue({ readablePackageUris: async (_c: unknown, uris: readonly string[]) => new Set(uris) });
+    const view = await loadReadHiddenView(reader, 'p1');
+    expect(view.hiddenPackageIds).toEqual(new Set());
+    expect(getPackageSnapshot({ host: 'neuralis-workspace', projectId: 'p1', userId: 'u', readHidden: view }).packages.find((pkg) => pkg.id === SRC)).toMatchObject({ status: 'partial', partialReason: 'source-offline' });
+    services.get.mockReturnValue({ readablePackageUris: async () => new Set<string>() });
+    expect((await loadReadHiddenView(reader, 'p1')).hiddenPackageIds).toEqual(new Set([SRC]));
+  });
+
   it('a project with no candidate asks nothing', async () => {
     const readablePackageUris = vi.fn();
     services.get.mockReturnValue({ readablePackageUris });

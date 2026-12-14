@@ -25,53 +25,6 @@ FROM node:26-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43dde
 ARG PNPM_VERSION=12.6.0
 RUN npm install -g --allow-scripts=pnpm pnpm@${PNPM_VERSION} && pnpm --version
 
-# ── extism-js fetch stage ───────────────────────────────────
-# Pinned, checksum-verified download from the official extism/js-pdk release.
-# Runs as a dedicated stage so the binary is fetched once and COPY'd into the
-# runner. Any failure here (network, checksum mismatch, arch support) fails the
-# image build loudly — no silent fallback.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS extism-js-dl
-ARG EXTISM_JS_VERSION=v1.7.0
-ARG TARGETARCH
-RUN apk add --no-cache curl ca-certificates && \
-    case "${TARGETARCH:-amd64}" in \
-      amd64) ARCH=x86_64 ;; \
-      arm64) ARCH=aarch64 ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac && \
-    URL="https://github.com/extism/js-pdk/releases/download/${EXTISM_JS_VERSION}/extism-js-${ARCH}-linux-${EXTISM_JS_VERSION}.gz" && \
-    curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o /tmp/extism-js.gz "${URL}" && \
-    EXPECTED_SHA=$(curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 "${URL}.sha256" | awk '{print $1}') && \
-    echo "${EXPECTED_SHA}  /tmp/extism-js.gz" | sha256sum -c - && \
-    gunzip /tmp/extism-js.gz && \
-    chmod +x /tmp/extism-js
-
-# ── binaryen fetch stage ────────────────────────────────────
-# extism-js shells out to `wasm-merge` (and `wasm-opt`) from binaryen. The
-# js-pdk install.sh still names version_125; this pin is newer and is proved by
-# building a WASM package with the pinned extism-js before it ships. The archive
-# checksums are PINNED here (recorded from the release's .sha256 assets), so a
-# replaced release asset fails the build. Ships only the two binaries we
-# actually need into the runner.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS binaryen-dl
-ARG BINARYEN_VERSION=version_133
-ARG BINARYEN_SHA256_X86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-ARG BINARYEN_SHA256_AARCH64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
-ARG TARGETARCH
-RUN apk add --no-cache curl ca-certificates tar && \
-    case "${TARGETARCH:-amd64}" in \
-      amd64) ARCH=x86_64; EXPECTED_SHA="${BINARYEN_SHA256_X86_64}" ;; \
-      arm64) ARCH=aarch64; EXPECTED_SHA="${BINARYEN_SHA256_AARCH64}" ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac && \
-    URL="https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-${ARCH}-linux.tar.gz" && \
-    curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o /tmp/binaryen.tar.gz "${URL}" && \
-    echo "${EXPECTED_SHA}  /tmp/binaryen.tar.gz" | sha256sum -c - && \
-    mkdir -p /tmp/binaryen && \
-    tar -xzf /tmp/binaryen.tar.gz -C /tmp/binaryen --strip-components=1 && \
-    test -x /tmp/binaryen/bin/wasm-merge && \
-    test -x /tmp/binaryen/bin/wasm-opt
-
 # ── landlock sandboxer build stage ──────────
 # The OS-enforcement helper: a tiny, dependency-free, musl-static binary that
 # turns on a Landlock LSM filesystem sandbox for LOWER-TRUST agent shells, then
@@ -123,57 +76,16 @@ RUN for root in packages apps; do (cd "$root" && for manifest in */package.json;
       if [ -n "$pre" ]; then mkdir -p "/out/$root/$dir/$(dirname "$pre")" && cp "$dir/$pre" "/out/$root/$dir/$pre"; fi || exit 1; \
     done) || exit 1; done
 
-# ── Local package sources ───────────────────────────────────
-# A package registered from a folder or a tarball OUTSIDE this repository
-# (`pnpm neuralis:pkg add --path|--tarball` → a `file:` dependency of
-# neuralis/package.json) reaches the build only as a named context: the
-# generated compose (`buildComposeContent`, re-run by `pnpm neuralis:rebuild`
-# before every build) OVERRIDES one of these empty stages per registered source,
-# in name order. An unused slot stays empty. The slot count is a bound, not a
-# list: neuralis/scripts/build/build-workspace.mjs (`LOCAL_SOURCE_SLOTS`)
-# refuses more sources than there are stages.
-FROM scratch AS localpkg0
-FROM scratch AS localpkg1
-FROM scratch AS localpkg2
-FROM scratch AS localpkg3
-FROM scratch AS localpkg4
-FROM scratch AS localpkg5
-FROM scratch AS localpkg6
-FROM scratch AS localpkg7
-# The lock a previous green build resolved the local packages' own registry
-# dependencies to — exported by `pnpm neuralis:rebuild`, used only when it was
-# resolved over the SAME tracked pnpm-lock.yaml — and the private-scope record
-# beside it (every scope this machine has seen served privately). Empty when
-# neither is there.
+# The private-scope record (every scope this machine has seen served
+# privately), handed in by the generated compose as the `buildlock` named
+# context; empty when there is none.
 FROM scratch AS buildlock
-
-# Place every source in the build workspace (`local/<name>/` as a workspace
-# member, a tarball as `local-tgz/<name>.tgz`) and write the build-side copies
-# of the host manifest and pnpm-workspace.yaml that point at them. The tracked
-# files are never edited. A local package whose own manifest cannot be built
-# here (a `link:`/`file:` spec that leaves it, a missing `build` script) fails
-# THIS step with the package and the spec named.
-FROM base AS local-sources
-WORKDIR /stage
-COPY --from=manifests /out/ ./ws/
-COPY pnpm-workspace.yaml ./ws/
-COPY neuralis/package.json ./ws/neuralis/
-COPY neuralis/scripts/build/build-workspace.mjs /tmp/build-workspace.mjs
-COPY --from=localpkg0 / ./slots/0/
-COPY --from=localpkg1 / ./slots/1/
-COPY --from=localpkg2 / ./slots/2/
-COPY --from=localpkg3 / ./slots/3/
-COPY --from=localpkg4 / ./slots/4/
-COPY --from=localpkg5 / ./slots/5/
-COPY --from=localpkg6 / ./slots/6/
-COPY --from=localpkg7 / ./slots/7/
-RUN node /tmp/build-workspace.mjs stage /stage/ws /stage/slots /out
 
 # ── Build (ONE pnpm workspace: install → build → deploy) ────
 # The tracked pnpm-lock.yaml is the install's authority, and `pnpm deploy`
 # produces the runner's node_modules from the SAME graph: every package —
-# workspace, local folder, tarball, registry, any scope — lands as a REAL
-# directory at node_modules/<name>, its `files` whitelist applied.
+# workspace or registry, any scope — lands as a REAL directory at
+# node_modules/<name>, its `files` whitelist applied.
 #
 # `--config.node-linker=hoisted` rides ONLY these command lines: it is what
 # makes the deploy copy real directories instead of `.pnpm/` symlinks, and it
@@ -196,12 +108,9 @@ RUN apk add --no-cache python3 make g++ && ln -sf python3 /usr/local/bin/python
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 WORKDIR /src
 
-COPY package.json pnpm-lock.yaml* ./
-COPY --from=local-sources /out/pnpm-workspace.yaml ./
+COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml ./
 COPY --from=manifests /out/ ./
-COPY --from=local-sources /out/neuralis/ ./neuralis/
-COPY --from=local-sources /out/local-manifests/ ./
-COPY --from=local-sources /out/local-tgz/ ./local-tgz/
+COPY neuralis/package.json ./neuralis/
 COPY --from=buildlock / /tmp/buildlock/
 COPY neuralis/scripts/build/build-workspace.mjs /tmp/build-workspace.mjs
 
@@ -225,13 +134,9 @@ COPY neuralis/scripts/build/build-workspace.mjs /tmp/build-workspace.mjs
 # chain; the `[ -n "$found" ]` guard below still fails loud if NO gyp_main.py
 # exists.
 #
-# The lock: with no local package the tracked lock is FROZEN. A local package is
-# not in the tracked lock (it cannot be — its path is this machine's), so its
-# own dependencies resolve here: from the exported build lock when it fits,
-# else fresh, and either way every tracked lock line must survive unchanged or
-# the build fails. The exported lock is refused when it was resolved for another
-# set of local packages (one removed or added since) or a tarball it pins changed
-# since (same staged path, new bytes).
+# The tracked lock is FROZEN: the image builds the workspace and nothing else
+# (a package from a folder or a tarball joins the host with `neuralis package
+# install`, and the `burned` stage below installs the record's pinned ones).
 #
 # Before pnpm touches the network, a scope a lock, a manifest or the private-scope
 # record shows served by a private registry must have its route in the .npmrc
@@ -250,15 +155,7 @@ RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     pnpm --version && \
     found="$(find /usr/local/lib/node_modules/pnpm/dist -name 'gyp_main.py' 2>/dev/null || true)" && \
     [ -n "$found" ] && printf '%s\n' "$found" | xargs chmod +x && \
-    cp pnpm-lock.yaml /tmp/tracked-lock.yaml && \
-    if [ -n "$(ls -A local 2>/dev/null)$(ls -A local-tgz 2>/dev/null)" ]; then \
-      if node /tmp/build-workspace.mjs lock-base /tmp/buildlock /tmp/tracked-lock.yaml /src; then \
-        cp /tmp/buildlock/pnpm-lock.yaml pnpm-lock.yaml; fi && \
-      pnpm install --no-frozen-lockfile --config.node-linker=hoisted $rae && \
-      node /tmp/build-workspace.mjs verify-lock /tmp/tracked-lock.yaml pnpm-lock.yaml /src; \
-    else \
-      pnpm install --frozen-lockfile --config.node-linker=hoisted $rae; \
-    fi
+    pnpm install --frozen-lockfile --config.node-linker=hoisted $rae
 
 COPY tsconfig.base.json ./
 # The CLI build writes its third-party notices with the host's generator and
@@ -267,8 +164,7 @@ COPY neuralis/scripts/build/third-party-notices.mjs neuralis/scripts/build/third
 COPY neuralis/scripts/build/third-party neuralis/scripts/build/third-party
 
 # ── Build every workspace package, in dependency order ──
-# The platform's packages and every local folder package build the same way:
-# its `build` script, then — when it declares `neuralis.app.module` — its
+# Every platform package builds the same way: its `build` script, then — when it declares `neuralis.app.module` — its
 # workspace UI module (dist/app/, attached by the host at runtime) through the
 # kernel CLI called by its node path (the `neuralis-build` bin link is created
 # at install time, before the kernel's dist/ exists). `--sort` walks the
@@ -276,8 +172,7 @@ COPY neuralis/scripts/build/third-party neuralis/scripts/build/third-party
 # everything it reads; one at a time keeps peak memory where it was. No
 # package is named here: the set is the workspace.
 COPY packages packages
-COPY --from=local-sources /out/local/ ./local/
-RUN pnpm -r --sort --workspace-concurrency=1 --filter './packages/*' --filter './local/*' \
+RUN pnpm -r --sort --workspace-concurrency=1 --filter './packages/*' \
       exec node /tmp/build-workspace.mjs build-package /src/packages/package-system
 
 # The runner's node_modules: the host's production dependency closure, every
@@ -289,10 +184,9 @@ RUN pnpm -r --sort --workspace-concurrency=1 --filter './packages/*' --filter '.
 # refuses the same set — the export at attach, in the widget's place), every
 # installed package is judged by the runtime provider's admission predicate and,
 # as a set, for two packages claiming one contract or config key (a package
-# built here — workspace or local — that fails either fails the build; a
-# registry package is named and refused, and the boot leaves it out alone by
-# the record `_runtime/build/validate.json`), and — when local packages were
-# built — the lock they resolved to is kept for export.
+# built here that fails either fails the build; a registry package is named and
+# refused, and the boot leaves it out alone by the record
+# `_runtime/build/validate.json`).
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     set -f && \
     rae="$(node /tmp/build-workspace.mjs release-age-excludes /root/.npmrc)" && \
@@ -302,9 +196,7 @@ RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
     node -e "require('@tailwindcss/oxide'); console.log('[deploy] tailwind oxide native binding OK')" && \
     node /tmp/build-workspace.mjs overrides /src/pnpm-workspace.yaml /deploy && \
     node /tmp/build-workspace.mjs ui-compat /deploy /src/packages/package-system /tmp/build-report/ui-compat.json && \
-    node /tmp/build-workspace.mjs validate /deploy /src/packages/package-system /src/neuralis/package.json /src/pnpm-lock.yaml /tmp/build-report/validate.json && \
-    if [ -n "$(ls -A /src/local 2>/dev/null)$(ls -A /src/local-tgz 2>/dev/null)" ]; then \
-      node /tmp/build-workspace.mjs export-lock /src/pnpm-lock.yaml /tmp/tracked-lock.yaml /tmp/build-report; fi
+    node /tmp/build-workspace.mjs validate /deploy /src/packages/package-system /src/neuralis/package.json /src/pnpm-lock.yaml /tmp/build-report/validate.json
 
 # ── App build (Next.js) ─────────────────────────────────────
 # Continues the builder — same workspace, every package built — on the deploy
@@ -320,10 +212,6 @@ FROM builder AS app-builder
 WORKDIR /src
 RUN rm -rf neuralis/node_modules && cp -a /deploy/node_modules neuralis/node_modules
 COPY neuralis neuralis
-# The build-side host manifest again (the whole-folder COPY above re-imported
-# the host's own, whose local `file:` paths exist only on the host). It is what
-# the standalone output embeds as the runner's package.json.
-COPY --from=local-sources /out/neuralis/package.json neuralis/package.json
 # Whether the server runs in a container is a RUNTIME fact (the kernel's
 # `detectDocker`, handed to the workspace page as a prop) — never a NEXT_PUBLIC_*
 # build constant: the same build runs in this image and as a native host.
@@ -431,13 +319,6 @@ ARG UV_VERSION=0.13.9
 RUN python3 -m pip install --break-system-packages --no-cache-dir "uv==${UV_VERSION}" && \
     uv --version >/dev/null
 
-# extism-js + binaryen (wasm-merge, wasm-opt) — the WASM build toolchain for
-# user packages. Copied from dedicated fetch stages (pinned, checksum-verified).
-COPY --from=extism-js-dl /tmp/extism-js /usr/local/bin/extism-js
-COPY --from=binaryen-dl /tmp/binaryen/bin/wasm-merge /usr/local/bin/wasm-merge
-COPY --from=binaryen-dl /tmp/binaryen/bin/wasm-opt /usr/local/bin/wasm-opt
-RUN extism-js --version && wasm-merge --version && wasm-opt --version
-
 # The Landlock sandboxer — the OS-enforcement wrapper spawned for
 # lower-trust agent shells (agent-core shellRunner). Resolved at runtime by
 # NEURALIS_LANDLOCK_SANDBOXER (default /usr/local/bin/nrs-sandboxer). The smoke
@@ -472,7 +353,7 @@ RUN ln -s /usr/local/lib/neuralis-cli/dist/neuralis.mjs /usr/local/bin/neuralis 
 RUN --mount=type=bind,source=neuralis/scripts/build,target=/tmp/notices \
     node /tmp/notices/third-party-notices.mjs --title "The Neuralis image (neuralisapp/neuralis)" \
       --os apk /lib/apk/db/installed --tree /usr/local/lib/node_modules \
-      --binary node --binary uv --binary extism-js --binary binaryen --binary musl \
+      --binary node --binary uv --binary musl \
       --also /neuralis/_runtime/THIRD_PARTY_NOTICES.md --also /usr/local/lib/neuralis-cli/THIRD_PARTY_NOTICES.md \
       --out /usr/share/licenses/neuralis/THIRD_PARTY_NOTICES.md
 
@@ -542,3 +423,40 @@ ENV NEURALIS_VERSION=${NEURALIS_VERSION}
 ENV NEURALIS_REVISION=${NEURALIS_REVISION}
 
 CMD ["node", "_runtime/server.js"]
+
+# ── The burn (`neuralis rebuild` on this machine only) ──────
+# The install record's packages that cannot run from their store folder, over
+# the image above: the generated compose (`buildComposeContent`) builds THIS
+# target when the record burns one, and hands in `burn.json` (`burn`), the
+# store root its stored trees live in (`trees`) and the private-scope record
+# (`buildlock`) as named contexts, each overriding the empty stage of its name;
+# the one RUN bind-mounts them (and the build helper, `burnhelper`) read-only,
+# never COPYs them, so no layer of the image carries any of them.
+# The layer is the one an npm install folder's generated Dockerfile runs
+# (scripts/setup/compose.mts `BURN_RUN_LINES`; a drift test holds the two
+# equal): the burn as root — with the native build tools whenever it installs
+# anything (a stored tree burns because it runs an install script), requested `--upgrade` so a cached
+# runner layer from an older Alpine index stays consistent — then the
+# UI-compatibility and admission checks over the whole set. A release build
+# never reaches this stage — the last stage below is the image it ships.
+FROM scratch AS burn
+FROM scratch AS trees
+FROM scratch AS burnhelper
+COPY neuralis/scripts/build/build-workspace.mjs /
+FROM runner AS burned
+USER root
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
+    --mount=type=bind,from=burnhelper,target=/tmp/operator/helper \
+    --mount=type=bind,from=burn,target=/tmp/operator/burn \
+    --mount=type=bind,from=trees,target=/tmp/operator/trees \
+    --mount=type=bind,from=buildlock,target=/tmp/operator/buildlock \
+    tools=$(node /tmp/operator/helper/build-workspace.mjs build-tools /tmp/operator/burn) && \
+    if [ "$tools" = yes ]; then apk add --no-cache --upgrade --virtual .operator-build python3 make g++; fi && \
+    node /tmp/operator/helper/build-workspace.mjs operator-install /tmp/operator/burn /neuralis /root/.npmrc /tmp/operator/trees /tmp/operator/buildlock && \
+    node /tmp/operator/helper/build-workspace.mjs ui-compat /neuralis /neuralis/node_modules/@neuralis/package-system /neuralis/_runtime/build/ui-compat.json && \
+    node /tmp/operator/helper/build-workspace.mjs validate /neuralis /neuralis/node_modules/@neuralis/package-system /neuralis/package.json - /neuralis/_runtime/build/validate.json /tmp/operator/burn/burn.json && \
+    if [ "$tools" = yes ]; then apk del .operator-build; fi && rm -rf /root/.npm /root/.cache
+USER nextjs
+
+# The default target — the image a release ships — is the runner as it is.
+FROM runner

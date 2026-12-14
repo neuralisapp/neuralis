@@ -1,0 +1,30 @@
+{
+  "id": "ea6fab15-767f-4b7a-98c9-30b6081a2628",
+  "action": "install",
+  "summary": {
+    "id": "u01-pending-tool",
+    "version": "1.0.0",
+    "integrity": "sha512-g3qvblwYT6SPBlqgzUphQ9ZusbrbGdiFcXbGz9DNa3FyGjVZqg3IrEcR++GE086s0vcE9mnN/jhy0GURFk84bg==",
+    "source": "tarball",
+    "description": "u01 upgrade fixture: a request left waiting",
+    "routes": [],
+    "tools": [
+      "u01_pending_health"
+    ],
+    "features": [],
+    "defaultRoleGrants": {},
+    "configKeys": [],
+    "credentials": [],
+    "connectors": [],
+    "sources": [],
+    "skills": 1,
+    "surfaces": 0,
+    "peers": [],
+    "dependencies": [],
+    "provenance": "none"
+  },
+  "requestedBy": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "via": "person",
+  "requestedAt": "2026-12-09T19:37:55.713Z",
+  "artifact": "package.tgz"
+}

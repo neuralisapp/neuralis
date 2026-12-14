@@ -46,8 +46,7 @@ import type {
 import { isSentinelId } from '@neuralis/package-system/contracts';
 import { meetsRequires } from '@neuralis/package-system/access';
 import { resolveMember } from '../auth/memberSession';
-import { getCommunityPackageRegistry } from '../packages/runtime';
-import { isPackageDefinitionVisible } from '../packages/packageVisibility';
+import { callerDefinitionOf, isPackageDefinitionVisible } from '../packages/packageVisibility';
 import { loadPackageReadVerdict, NO_READ_HIDDEN } from '../packages/packageReadFloor';
 import type { ProjectRecord } from '../store/projectTypes';
 import { getLogger } from '../logging/setup';
@@ -95,7 +94,7 @@ async function eventPackageVisibility(
   session: SessionContext,
   project: Pick<ProjectRecord, 'packageAccessFeature'>,
 ): Promise<'visible' | 'denied' | 'missing' | 'unjudged'> {
-  const definition = getCommunityPackageRegistry().getPackage(packageId);
+  const definition = callerDefinitionOf(packageId, session);
   if (!definition) return 'missing';
   const read = await loadPackageReadVerdict(session, session.projectId, packageId);
   if (read === 'unjudged') return 'unjudged';
@@ -218,7 +217,7 @@ export function materializeEvent(events: EventsSurface, event: NeuralisEvent): P
 }
 
 async function materializeNow(events: EventsSurface, event: NeuralisEvent): Promise<number> {
-  const resolved = events.declarationOf(event.type);
+  const resolved = events.declarationOf(event.type, event.publisher);
   if (!resolved) return 0;
   const { declaration, packageId } = resolved;
   const addressed = new Set(event.audience?.userIds ?? []);
@@ -251,6 +250,9 @@ async function materializeNow(events: EventsSurface, event: NeuralisEvent): Prom
         tone: declaration.notify?.tone ?? 'info',
         title: notificationTitle(declaration, event.data),
         ...(nav ? { nav } : {}),
+        ...(event.publisher !== undefined ? { publisher: event.publisher } : {}),
+        // Opening an app on arrival is a platform-level act: only an in-process publish, and only a row that navigates somewhere.
+        ...(declaration.notify?.open === 'on-arrival' && event.publisher === undefined && nav ? { open: true as const } : {}),
       });
       if (written) delivered += 1;
     } catch (err) {

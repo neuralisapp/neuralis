@@ -11,10 +11,24 @@ import type {
   PackageQueryRequest,
   PackageQueryResponse,
 } from '@neuralis/package-system';
-import { uninstallPackageFromProject } from './packageInstaller';
 import { getPackageRuntimeManager } from './PackageRuntimeManager';
-import { getEnv } from '../config/env';
-import { resolveProjectRoot } from '@neuralis/package-system/paths';
+import { hostedCallerLevel, isHostedUnreached } from './packageVisibility';
+
+/**
+ * The ONE answer for a package id the registry does not hold — and for one it
+ * holds but the caller cannot address (the routes call these for a hidden id),
+ * so the two are indistinguishable: same body, no side effect.
+ */
+export function unheldPackageQuery(packageId: string): PackageQueryResponse {
+  return { success: false, error: `Package not found: ${packageId}` };
+}
+
+/** {@link unheldPackageQuery} for the command lane: the two fallback operations name the package; any other operation has no handler. */
+export function unheldPackageCommand(packageId: string, operation: string): PackageCommandResponse {
+  return operation === 'runtime.invalidate' || operation === 'package.reload'
+    ? { success: false, error: `Package not found: ${packageId}` }
+    : { success: false, error: `No command handler for ${packageId}:${operation}` };
+}
 
 export async function handleDefaultCommunityPackageQuery(
   request: PackageQueryRequest,
@@ -25,14 +39,12 @@ export async function handleDefaultCommunityPackageQuery(
   const runtimeManager = getPackageRuntimeManager();
   const registry = runtimeManager.getRegistry();
   const runtime = runtimeManager.getRuntime();
-  const definition = registry.getPackage(request.packageId);
-
-  if (!definition) {
-    return {
-      success: false,
-      error: `Package not found: ${request.packageId}`,
-    };
-  }
+  const registered = registry.getPackage(request.packageId);
+  if (!registered) return unheldPackageQuery(request.packageId);
+  // A hosted name answers at the caller's own level; one no level reaches is not held.
+  const level = hostedCallerLevel(request.packageId, request.context, registered);
+  if (isHostedUnreached(level)) return unheldPackageQuery(request.packageId);
+  const definition = level?.definition ?? registered;
 
   switch (request.operation) {
     case 'definition.identity':
@@ -53,7 +65,8 @@ export async function handleDefaultCommunityPackageQuery(
       return {
         success: true,
         data:
-          runtime
+          level?.rows.package
+          ?? runtime
             .getSnapshot()
             .packages.find((entry) => entry.id === request.packageId) ?? null,
       };
@@ -67,10 +80,10 @@ export async function handleDefaultCommunityPackageCommand(
 ): Promise<PackageCommandResponse | undefined> {
   const runtimeManager = getPackageRuntimeManager();
   const registry = runtimeManager.getRegistry();
-  const payload = (request.payload ?? {}) as Record<string, unknown>;
 
   switch (request.operation) {
     case 'runtime.invalidate':
+      if (!registry.hasPackage(request.packageId)) return unheldPackageCommand(request.packageId, request.operation);
       runtimeManager.invalidateRuntime('manual', [request.packageId]);
       return {
         success: true,
@@ -80,12 +93,7 @@ export async function handleDefaultCommunityPackageCommand(
         },
       };
     case 'package.reload':
-      if (!registry.hasPackage(request.packageId)) {
-        return {
-          success: false,
-          error: `Package not found: ${request.packageId}`,
-        };
-      }
+      if (!registry.hasPackage(request.packageId)) return unheldPackageCommand(request.packageId, request.operation);
       await runtimeManager.reloadPackage(request.packageId);
       return {
         success: true,
@@ -94,17 +102,6 @@ export async function handleDefaultCommunityPackageCommand(
           revision: runtimeManager.getRuntime().getRevision(),
         },
       };
-    case 'package.remove':
-    case 'package.removeFromProject': {
-      const slug = typeof payload.slug === 'string' ? payload.slug : request.packageId;
-      const projectRoot = resolveProjectRoot(getEnv().projectsRoot, request.context.projectId);
-      const removed = await uninstallPackageFromProject(slug, projectRoot);
-      return {
-        success: removed,
-        data: { packageId: slug, removed },
-        ...(removed ? {} : { error: `Package not found in project: ${slug}` }),
-      };
-    }
     default:
       return undefined;
   }

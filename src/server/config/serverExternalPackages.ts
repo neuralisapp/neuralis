@@ -22,8 +22,8 @@ export type ManifestReader = (packageName: string) => unknown;
 /**
  * Local-source dependency predicate — the ONE host-src copy (canonical rule
  * statement: `scripts/build/build-workspace.mjs`). A `file:`/`link:` spec is
- * written only by `pnpm neuralis:pkg add --path/--tarball`: this machine's
- * image builds and installs it like any package, but it is never part of a
+ * a dependency line this machine's operator wrote by hand: its image builds
+ * and installs it like any package, but it is never part of a
  * PUBLIC artifact, so every derivation that pins the shippable set (the
  * externals pin test, the UI-binding contract, dep-manifest sweeps) excludes it.
  */

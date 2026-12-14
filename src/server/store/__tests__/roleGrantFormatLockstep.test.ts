@@ -8,8 +8,9 @@
  * it with feature ids it may not know; with it, the older build refuses to boot
  * (`DataFormatNewerError`, naming the kind and the checkpoint the upgrade took).
  *
- * This pins the CURRENT pair. Raising either half alone turns it red; the fix
- * is to raise the other half and move the pair here in the same change. The
+ * This pins the CURRENT pair. A role-grant raise alone turns it red; the fix is
+ * to raise the format too and move the pair here in the same change. A format
+ * raise that changes no role grant (v9, the catalogue entries) moves only its half. The
  * role-grant version is read through the exported read normalizer (an unseeded
  * record is seeded at it) because the constant itself is module-private.
  */
@@ -18,7 +19,7 @@ import { describe, expect, it } from 'vitest';
 import { migrateProjectRecord } from '../ProjectStore';
 import { HOST_DATA_FORMATS } from '../dataFormats';
 
-const PINNED = { roleGrantVersion: 23, projectFormatVersion: 6 } as const;
+const PINNED = { roleGrantVersion: 25, projectFormatVersion: 9 } as const;
 
 function currentRoleGrantVersion(): number {
   const seeded = migrateProjectRecord({

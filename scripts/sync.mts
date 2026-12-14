@@ -46,7 +46,6 @@ import {
   type RegistryOnlyPackage,
   type SyncablePackage,
 } from './setup/discoverPackages.mts';
-import { packageBindHostPath } from './mount/packageBind.mts';
 import { CliExit, type CliContext } from './cli/registry.mts';
 
 /**
@@ -297,15 +296,6 @@ function kernelCli(s: SyncSession): string {
   return join(s.neuralisDir, 'node_modules', '@neuralis', 'package-system', 'dist', 'src', 'cli', 'neuralis-build.js');
 }
 
-/** The machine-local compose override (empty when there is none). */
-function readOverride(s: SyncSession): string {
-  try {
-    return readFileSync(join(s.neuralisDir, 'docker-compose.override.yml'), 'utf-8');
-  } catch {
-    return '';
-  }
-}
-
 /**
  * Resolve a command-line argument to a package. Both the short slug and the full
  * registry name are accepted; an ambiguous slug (two scopes, same short name) is
@@ -466,8 +456,8 @@ export async function run(argv: string[], ctx: CliContext): Promise<number> {
     console.error(
       c.red('Nothing on this machine is syncable.\n') +
         '  Every builtin-class dependency resolves to a registry install, so there is\n' +
-        '  no source to rebuild from. Point one at a folder you are editing with\n' +
-        `  \`pnpm neuralis:pkg add <name> --path <dir>\`${registryOnly.length ? `, or rebuild the image.\n  From the registry: ${registryOnly.map((r) => r.name).join(', ')}` : '.'}`,
+        '  no source to rebuild from. A package folder you are editing joins the host\n' +
+        `  with \`neuralis package install <folder>\` (@neuralis/cli)${registryOnly.length ? `; rebuild the image for the rest.\n  From the registry: ${registryOnly.map((r) => r.name).join(', ')}` : '.'}`,
     );
     return 2;
   }
@@ -540,32 +530,14 @@ export async function run(argv: string[], ctx: CliContext): Promise<number> {
     }
   }
 
-  // A local folder BOUND over its installed copy (`pnpm neuralis:mount add
-  // <dir> --pkg <name>`) needs no swap: the container already reads the
-  // folder, so the build above IS the update — the process only has to restart
-  // to load it (and to recompute the UI module table, built once per package
-  // set). A folder without that bind is swapped like any other.
-  const overrideText = readOverride(s);
-  const bound = new Set(
-    requested.filter((p) => p.local && packageBindHostPath(overrideText, p.name) === p.dir).map((p) => p.name),
-  );
-
-  const plans = buildPlan(requested.filter((p) => !bound.has(p.name)), installed);
+  const plans = buildPlan(requested, installed);
   const targets = plans.filter((p) => p.diverged);
-  if (targets.length === 0 && bound.size === 0) {
+  if (targets.length === 0) {
     console.log(c.green('\n  Nothing to sync — every requested package matches the container.\n'));
     return 0;
   }
 
   const results: Array<{ slug: string; ok: boolean; detail: string }> = [];
-  for (const name of bound) {
-    const pkg = requested.find((p) => p.name === name)!;
-    results.push({
-      slug: pkg.slug,
-      ok: true,
-      detail: dryRun ? 'bound — would build in its folder and restart' : 'bound — built in its folder; the container reads it live (restart loads it)',
-    });
-  }
   for (const plan of targets) {
     try {
       assertSyncable(plan.pkg);

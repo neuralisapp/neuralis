@@ -192,10 +192,10 @@ describe('two-word-features-v1 — the stored ids take their two-word names', ()
     expect(afterAgentsStep).toMatchObject({ roleGrantVersion: 22, formatVersion: 5 });
     expect(afterAgentsStep!.roles.admin.grantedFeatures).toEqual(['core.agents', 'files.read', 'exec.device', 'device.own']);
     // The v4 apply re-read the record the v3 apply wrote — never its own dry-run snapshot.
-    expect(done).toMatchObject({ roleGrantVersion: 23, formatVersion: 6 });
+    expect(done).toMatchObject({ roleGrantVersion: 25, formatVersion: 9 });
     // v6: a lone half of the other-members'-computers pair is dropped (named in the audit log), device.own stays.
-    expect(done.roles.admin.grantedFeatures).toEqual(['core.agents', 'files.read', 'device.own']);
-    expect(done.roles.member.grantedFeatures).toEqual(['files.read', 'device.own']);
+    expect(done.roles.admin.grantedFeatures).toEqual(['core.agents', 'files.read', 'device.own', 'mcp.manage', 'user.packages']);
+    expect(done.roles.member.grantedFeatures).toEqual(['files.read', 'device.own', 'user.packages']);
   });
 });
 

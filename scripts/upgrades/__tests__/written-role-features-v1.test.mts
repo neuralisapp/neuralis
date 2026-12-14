@@ -117,7 +117,10 @@ describe('written-role-features-v1 — one id per right', () => {
     const after = json(join(f.appRoot, 'projects', 'p.json'));
     expect(after.roles.owner.grantedFeatures).toEqual(['*']);
     for (const name of Object.keys(SEEDED_BEFORE)) {
-      expect([...after.roles[name].grantedFeatures].sort(), name).toEqual(DEFAULT_ROLES[name]!.grantedFeatures.filter((id) => productIds.has(id)).sort());
+      // Later steps: `mcp.manage` (`written-role-mcp-manage-v1`), and `project.packages` — still
+      // `packages.manage` here — with `user.packages` (`written-role-project-packages-v1`).
+      const later = DEFAULT_ROLES[name]!.grantedFeatures.filter((id) => productIds.has(id) && id !== 'mcp.manage' && id !== 'user.packages');
+      expect([...after.roles[name].grantedFeatures].sort(), name).toEqual(later.map((id) => (id === 'project.packages' ? 'packages.manage' : id)).sort());
     }
     // The widenings, stated: manager and member fork (core.execute), viewer searches (files.read),
     // manager opens the desktop shell (machine.control) — each through an id it already held.

@@ -13,7 +13,11 @@
  * NEURALIS_APP_PORT. Every compose call runs in the install folder with no
  * `-f`: a `-f` makes Compose skip `docker-compose.override.yml`, and the stack
  * would come up without its mounts. The vector store is never stopped — the
- * data-format upgrade reads it — and is started when it is down.
+ * data-format upgrade reads it — and is started when it is down. An npm install
+ * folder's operator lines (a release before the install record wrote them)
+ * move into the record AFTER the upgrade: the first regeneration only names
+ * them, and the rebuild's own regeneration (`setup --compose-only`,
+ * `takeOverOperatorLines`) takes them over before it burns the record.
  *
  * Every process and probe goes through `StackPorts`, so the whole sequence is
  * unit-tested with a fake runner and no Docker. An image-only folder runs the
@@ -27,7 +31,7 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 import { companionUpArgs, composeDetail, readComposeStack, type ComposeStack, type DockerExec, type ExecResult } from '../host-broker/helper.mts';
-import { checkpointFromUpgradeOutput, upgradeRaisedNothing, upgradeResumed } from '../upgrade.mts';
+import { checkpointFromUpgradeOutput, upgradeRaisedNothing, upgradeResumed } from '../cli/upgradeLines.mts';
 import { composeRunArgs } from '../cli/registry.mts';
 
 export type { ComposeStack, ExecResult };

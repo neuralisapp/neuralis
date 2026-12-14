@@ -3,9 +3,12 @@ import type { PackageDefinition, PackageLoadOptions, ScopeOrigin, SourceScope, R
 import { canReceivePackageGrant } from '../projects/access';
 import { getRuntime } from '../host/bootstrap';
 import { BUILTIN_PACKAGE_IDS } from '../host/bootstrap';
-import type { ResolvedPackageRecord } from './packageRecords';
-import { applyGrantsPatch } from './reconcileBuiltinGrantChanges';
+import { isHostedName } from '../host/builtinSlots';
+import { hostPackageReaches, type ResolvedPackageRecord } from './packageRecords';
+import { applyGrantsPatch, nonBuiltinGrantRefusal } from './reconcileBuiltinGrantChanges';
 import { getProjectById, updateProject, removeDeletedPackageReferences } from '../store/ProjectStore';
+import { getNativeFeatures } from '../host/builtinFeatures';
+import { writeAuditLog } from '../store/AuditStore';
 
 /** A loaded package's owning source: its scope and, when recorded, its plane. */
 type OwnerEntry = { scope: SourceScope; origin?: ScopeOrigin };
@@ -44,27 +47,32 @@ export type PackageSyncResult = {
 
 /**
  * What a project package was (re)loaded FROM: the scanner record's definition
- * after trust overrides, plus the WASM artifact stamp. Computed from the RECORD,
- * never from the loader's stored definition — the loader builds and mutates its
- * own copy (a `lifecycle` shell), so that one never equals what went in, and a
- * rebuilt WASM module changes no manifest byte. One `JSON.stringify` per record
- * per sync.
+ * after trust overrides. Computed from the RECORD, never from the loader's
+ * stored definition — the loader builds and mutates its own copy (a
+ * `lifecycle` shell), so that one never equals what went in. One
+ * `JSON.stringify` per record per sync.
  */
 function inputKeyOf(record: ResolvedPackageRecord): string {
-  return `${JSON.stringify(record.definition)}\0${record.artifactStamp ?? ''}\0${record.unavailable ?? ''}`;
+  return `${JSON.stringify(record.definition)}\0${record.unavailable ?? ''}\0${record.contributions ?? 'all'}\0${JSON.stringify(record.foreign ?? null)}`;
 }
 
-/** What `NOT_AVAILABLE` says, to the model (`<packages>`) and to a person (the Packages panel). */
-const DEVICE_OFFLINE_TEXT = 'Not available — the device that holds this package is offline. It returns when the device reconnects.';
+/** What a not-available package says, to the model (`<packages>`) and to a person (the Packages panel). */
+const NOT_AVAILABLE_TEXT: Readonly<Record<NonNullable<ResolvedPackageRecord['unavailable']>, string>> = {
+  'device-offline': 'Not available — the device that holds this package is offline. It returns when the device reconnects.',
+  'source-offline': 'Not available — the source that holds this package cannot be read right now. It returns when the source can be read again.',
+};
 
 /**
  * The loader's three inputs for a record. An UNAVAILABLE device package loads
  * as a stub — its name, version and access only, nothing to run or advertise
  * (no skill whose body cannot be read, no grant to apply) — with no root and no
  * read at all; a device package otherwise loads through its own reader, so its
- * root is never opened on this disk.
+ * root is never opened on this disk. The contributions mode is always passed
+ * explicitly, so a path leaving `markdown-only` loads `all` on its next sync
+ * rather than inheriting the loader's stored mode.
  */
 function loaderInputsOf(record: ResolvedPackageRecord): { definition: PackageDefinition; packageRoot?: string; options?: PackageLoadOptions } {
+  const contributions = record.contributions ?? 'all';
   if (record.unavailable) {
     const { id, name, version, icon, source, access, requires } = record.definition;
     // The base-access gate and the provided features stay (who may see it, what
@@ -81,13 +89,13 @@ function loaderInputsOf(record: ResolvedPackageRecord): { definition: PackageDef
         ...(source !== undefined ? { source } : {}),
         ...(access !== undefined ? { access } : {}),
         ...(Object.keys(gates).length > 0 ? { requires: gates } : {}),
-        description: DEVICE_OFFLINE_TEXT,
-        descriptionForModel: DEVICE_OFFLINE_TEXT,
+        description: NOT_AVAILABLE_TEXT[record.unavailable],
+        descriptionForModel: NOT_AVAILABLE_TEXT[record.unavailable],
       },
-      options: { unavailable: record.unavailable },
+      options: { unavailable: record.unavailable, contributions },
     };
   }
-  return { definition: record.definition, packageRoot: record.packageRoot, ...(record.reader ? { options: { reader: record.reader } } : {}) };
+  return { definition: record.definition, packageRoot: record.packageRoot, options: { ...(record.reader ? { reader: record.reader } : {}), contributions, ...(record.foreign ? { foreign: record.foreign } : {}) } };
 }
 
 export class PackageRuntimeManager {
@@ -102,8 +110,8 @@ export class PackageRuntimeManager {
    * `#projectPackageIds` (kept a plain `Set` so membership readers + tests are
    * untouched). A package absent from this map (builtins, default `_packages/`)
    * is treated as `{ kind: 'project' }` ⇒ never scope-hidden. Consumers read it
-   * via `getPackageOwnerScope` + `getPackageOwnerOrigin` and feed `canAccessScope`
-   * for advertise isolation; the origin (the source's plane) rides beside the
+   * via `getPackageOwnerScope` + `getPackageOwnerOrigin` and feed
+   * `canReachPackageOwner` (`canAccessScope`) for advertise isolation; the origin (the source's plane) rides beside the
    * scope so a user-scope DEVICE folder's packages serve their owner alone.
    */
   readonly #packageOwnerScope = new Map<string, Map<string, OwnerEntry>>();
@@ -329,9 +337,9 @@ export class PackageRuntimeManager {
   }
 
   /**
-   * Reload a single project package from disk. Used after trust flips or a build
-   * completes — re-reads the manifest, re-applies trust overrides from the
-   * ProjectRecord, and invokes the loader so WASM / MCP / declarative state
+   * Reload a single project package from disk. Used after a trust flip —
+   * re-reads the manifest, re-applies trust overrides from the
+   * ProjectRecord, and invokes the loader so MCP / declarative state
    * reflects the latest on-disk + config.
    */
   async reloadProjectPackage(projectId: string, packageId: string): Promise<void> {
@@ -475,8 +483,9 @@ export class PackageRuntimeManager {
     this.#assertActive(state.loader.getStatus(record.packageId), record.packageId);
     await state.loader.start(record.packageId);
     // Feature-gate inheritance: merge package's defaultRoleGrants into project roles
-    // (never from a stub: an unreachable package grants nothing).
-    if (!record.unavailable) await this.#applyFeatureGrants(record);
+    // (never from a stub: an unreachable package grants nothing, nor does a
+    // markdown-only root, whose `requires` the loader narrowed to its gate).
+    if (!record.unavailable && record.contributions !== 'markdown-only') await this.#applyFeatureGrants(record);
   }
 
   /**
@@ -506,15 +515,30 @@ export class PackageRuntimeManager {
    * project-dropped package declares. An owner can still grant them by hand —
    * `GET /api/admin/feature-catalog` builds from the runtime registry, so a
    * `_packages/` package's `providesFeatures` remain listed and grantable.
+   *
+   * **And it may grant only ids it alone owns** (`nonBuiltinGrantRefusal`): a
+   * native feature id or a `platform.*` id in its `defaultRoleGrants` is refused
+   * — the package still loads — and the refusal is one `package.grant_refused`
+   * audit row per applied version, naming the package and the refused ids.
    */
   async #applyFeatureGrants(record: ResolvedPackageRecord): Promise<void> {
-    const grants = record.definition.requires?.defaultRoleGrants;
-    if (!grants) return;
     if (BUILTIN_PACKAGE_IDS.has(record.packageId)) return;
     const projectId = record.ownerProjectId;
     if (!projectId || record.ownerScope?.kind !== 'project') return;
-    const providedFeatures = new Set(providedFeatureIds(record.definition.requires?.providesFeatures));
-    const version = record.definition.version ?? '0.0.0';
+    await this.applyPackageGrants(projectId, record.packageId, record.definition);
+  }
+
+  /**
+   * One project-scope package's `defaultRoleGrants` onto its project's roles,
+   * once per version, under the same floors (`applyGrantsPatch`,
+   * `nonBuiltinGrantRefusal`): a `_packages/` drop, a project-scope source's
+   * package, or a code package installed for that project (its runner row).
+   */
+  async applyPackageGrants(projectId: string, packageId: string, definition: PackageDefinition): Promise<void> {
+    const grants = definition.requires?.defaultRoleGrants;
+    if (!grants) return;
+    const providedFeatures = new Set(providedFeatureIds(definition.requires?.providesFeatures));
+    const version = definition.version ?? '0.0.0';
 
     try {
       // Cheap snapshot pre-check: the common case is "already applied at this
@@ -523,15 +547,33 @@ export class PackageRuntimeManager {
       // on the record the chain hands it.
       const project = await getProjectById(projectId);
       if (!project) return;
-      if (project.appliedPackageGrants?.[record.packageId] === version) return;
+      if (project.appliedPackageGrants?.[packageId] === version) return;
 
-      await updateProject(projectId, (p) =>
-        applyGrantsPatch(p, record.packageId, version, grants, providedFeatures, canReceivePackageGrant),
-      );
+      const refuseFeature = nonBuiltinGrantRefusal(new Set(getNativeFeatures()));
+      let refused: Record<string, string[]> = {};
+      await updateProject(projectId, (p) => {
+        const result = applyGrantsPatch(p, packageId, version, grants, providedFeatures, canReceivePackageGrant, refuseFeature);
+        refused = result.refused;
+        return result.patch;
+      });
+      if (Object.keys(refused).length > 0) {
+        await writeAuditLog({
+          userId: null,
+          action: 'package.grant_refused',
+          target: `${projectId}/${packageId}`,
+          details: { packageId: packageId, version, refused },
+        });
+      }
     } catch {
       // Non-critical: log and continue
-      console.warn(`[PackageRuntimeManager] Failed to apply feature grants for ${record.packageId}`);
+      console.warn(`[PackageRuntimeManager] Failed to apply feature grants for ${packageId}`);
     }
+  }
+
+  /** A project-level runner row removed: its grants go as a deleted project package's do. */
+  async revokePackageGrants(projectId: string, packageId: string, definition: PackageDefinition): Promise<void> {
+    const state = await this.ensureInitialized();
+    await this.#revokeFeatureGrants(state, projectId, packageId, definition);
   }
 
   /**
@@ -548,10 +590,16 @@ export class PackageRuntimeManager {
     try {
       const project = await getProjectById(projectId);
       const provided = [...new Set([...providedFeatureIds(definition?.requires?.providesFeatures), ...Object.values(project?.packageGrantFeatures?.[packageId] ?? {}).flat()])];
-      // Features still backed by another loaded package must not be revoked.
+      // Features still backed by another package loaded FOR THIS PROJECT must
+      // not be revoked — a host package whose code rows do not reach the
+      // project backs nothing here.
       const stillProvided = new Set<string>();
       for (const def of state.loader.listLoaded()) {
-        if (def.id === packageId || (!BUILTIN_PACKAGE_IDS.has(def.id) && !this.#projectPackageIds.get(projectId)?.has(def.id))) continue;
+        if (def.id === packageId) continue;
+        const backs = BUILTIN_PACKAGE_IDS.has(def.id) || isHostedName(def.id)
+          ? hostPackageReaches(def.id, { projectId })
+          : this.#projectPackageIds.get(projectId)?.has(def.id) === true;
+        if (!backs) continue;
         for (const f of providedFeatureIds(def.requires?.providesFeatures)) stillProvided.add(f);
       }
       const revoke = new Set(provided.filter((f) => !stillProvided.has(f)));

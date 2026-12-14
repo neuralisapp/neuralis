@@ -1,0 +1,10 @@
+{
+  "scopes": {
+    "@u01corp": {
+      "origins": [
+        "https://npm.u01.test/"
+      ],
+      "firstSeen": "2026-12-09T19:40:00Z"
+    }
+  }
+}

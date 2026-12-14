@@ -20,6 +20,12 @@ import { fileURLToPath } from 'node:url';
 
 const appRoot = await mkdtemp(join(tmpdir(), 'nrs-events-project-'));
 
+const hub = vi.hoisted(() => ({
+  channels: [] as Array<{ packageId: string; channel: string; feature: string; subscribe: (s: unknown, p: unknown, emit: (name: string, payload: unknown) => void) => () => void }>,
+  /** Install-row reach of a package for `(projectId, userId)`; default exempt. */
+  reach: ((_id: string, _caller: { projectId: string; userId?: string }) => 'exempt') as (id: string, caller: { projectId: string; userId?: string }) => 'exempt' | 'reaches' | 'hidden',
+}));
+
 vi.mock('@/server/config/env', () => ({
   getEnv: () => ({ appRoot, projectsRoot: join(appRoot, 'projects-data') }),
 }));
@@ -32,7 +38,11 @@ vi.mock('@/server/auth/resolveSessionContext', () => ({
   })),
 }));
 vi.mock('@/server/host/bootstrap', () => ({
-  getRuntime: async () => ({ whenReady: async () => {}, channels: () => [] }),
+  getRuntime: async () => ({ whenReady: async () => {}, channels: () => hub.channels }),
+}));
+vi.mock('@/server/host/builtinSlots', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/server/host/builtinSlots')>()),
+  codeReachOf: (id: string, caller: { projectId: string; userId?: string }) => hub.reach(id, caller),
 }));
 vi.mock('@/server/packages/runtime', () => ({
   ensureCommunityRuntime: async () => {},
@@ -46,6 +56,7 @@ vi.mock('@/server/store/PlatformConfigStore', () => ({
 
 import { GET } from '../route';
 import { updateProject } from '@/server/store/ProjectStore';
+import { resolveSessionContext } from '@/server/auth/resolveSessionContext';
 
 const member = (userId: string, role: string) => ({
   userId, name: userId, email: `${userId}@x.co`, role, position: role, tier: role === 'owner' ? 1 : 20, addedAt: 't',
@@ -145,6 +156,29 @@ describe('/api/events — the `project` channel', () => {
   });
 });
 
+describe('/api/events — a package channel rides only where its code reaches', () => {
+  afterEach(() => {
+    hub.channels = [];
+    hub.reach = () => 'exempt';
+  });
+
+  it('a code package installed for p1 alone: its channel subscribes on a p1 hub, never on another project hub', async () => {
+    const subscribed: string[] = [];
+    hub.channels = [{
+      packageId: '@acme/scoped', channel: 'acme', feature: 'acme.read',
+      subscribe: (s) => { subscribed.push((s as { projectId: string }).projectId); return () => {}; },
+    }];
+    hub.reach = (_id, caller) => (caller.projectId === 'p1' ? 'reaches' : 'hidden');
+    vi.mocked(resolveSessionContext).mockResolvedValue({ userId: 'u1', projectId: 'p1', role: 'member', priority: 20, grantedFeatures: ['acme.read'] } as never);
+    await openHub();
+    expect(subscribed).toEqual(['p1']);
+
+    // Paired: the same user, same channel, a hub the row does not reach.
+    hub.reach = () => 'hidden';
+    await openHub();
+    expect(subscribed).toEqual(['p1']);
+  });
+});
 
 describe('/api/events — discovered channel coverage', () => {
   it('the client channel union covers the package channel files and host arms exactly', () => {

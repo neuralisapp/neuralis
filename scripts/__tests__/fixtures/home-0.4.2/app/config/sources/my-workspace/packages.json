@@ -1,0 +1,220 @@
+{
+  "source": "packages",
+  "scope": {
+    "kind": "project"
+  },
+  "connection": {
+    "kind": "host",
+    "config": {
+      "root": "_packages",
+      "hostRoot": "/tmp/up042/home/projects/my-workspace/_packages"
+    }
+  },
+  "permissions": {
+    "default": {
+      "read": true,
+      "write": true,
+      "exec": false
+    },
+    "paths": [
+      {
+        "pattern": "packages://*/tools/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://*/files/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://*/assets/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://*/src/**",
+        "permissions": {
+          "read": true,
+          "write": false
+        }
+      },
+      {
+        "pattern": "packages://agent-core/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "packages://agent-core/tools/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/skills/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/instructions/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/rules/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/agents/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/assets/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://agent-core/src/**",
+        "permissions": {
+          "read": true,
+          "write": false
+        }
+      },
+      {
+        "pattern": "packages://brain-core/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "packages://brain-core/tools/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/skills/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/agents/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/rules/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/docs/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/assets/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        }
+      },
+      {
+        "pattern": "packages://brain-core/src/**",
+        "permissions": {
+          "read": true,
+          "write": false
+        }
+      }
+    ]
+  },
+  "description": "Project package drop-zone (_packages/) — WASM and source packages load from here.",
+  "sync": {
+    "exclude": [
+      "node_modules/**",
+      "**/node_modules/**",
+      ".git/**",
+      "**/.git/**",
+      "dist/**",
+      "**/dist/**",
+      "build/**",
+      "**/build/**",
+      "*.tsbuildinfo",
+      "**/*.tsbuildinfo",
+      "*.wasm",
+      "**/*.wasm",
+      ".env",
+      "**/.env",
+      ".env.*",
+      "**/.env.*",
+      "*.pem",
+      "**/*.pem",
+      "*.key",
+      "**/*.key",
+      "id_rsa",
+      "**/id_rsa",
+      "id_ed25519",
+      "**/id_ed25519",
+      "credentials/**",
+      "**/credentials/**"
+    ],
+    "trigger": "auto",
+    "alwaysActive": true,
+    "lastSync": "2026-12-09T19:36:16.208Z",
+    "status": "active",
+    "checkpoint": "2026-12-09T19:34:16.332Z",
+    "lastSyncResult": {
+      "filesAdded": 0,
+      "filesUpdated": 0,
+      "filesRemoved": 0,
+      "chunksRemoved": 0,
+      "filesSkipped": 1,
+      "durationMs": 44
+    },
+    "stats": {
+      "indexedCount": 0,
+      "unindexedCount": 0,
+      "filesCount": 0,
+      "computedAt": "2026-12-09T19:34:16.360Z"
+    }
+  },
+  "createdAt": "2026-12-09T19:29:45.842Z",
+  "updatedAt": "2026-12-09T19:36:16.208Z",
+  "createdBy": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "declaredRepairVersion": 1,
+  "formatVersion": 8,
+  "baselineRepairVersion": 5
+}

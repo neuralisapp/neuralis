@@ -132,6 +132,65 @@ describe('catch-all COOKIE plane — the named agent is verified before it becom
   });
 });
 
+describe('catch-all TICKET plane — a background command\'s ticket answers to the CURRENT role', () => {
+  const ticketCall = () => GET(
+    new NextRequest('http://localhost:3100/api/packages/agent-core/conversations', { headers: new Headers({ authorization: 'Bearer nrs1.x.secret' }) }),
+    { params: Promise.resolve({ path: ['agent-core', 'conversations'] }) },
+  );
+  const snapshot = { userId: 'u1', projectId: 'p1', agentId: 'mine', requestId: 'r1', role: 'member', priority: 20, grantedFeatures: ['core.execute', 'brain.write'], agentAccess: '*' as const };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getSessionUser.mockResolvedValue(null);
+    mocks.getUserById.mockResolvedValue({ id: 'u1', status: 'active', mustChangePassword: false });
+    mocks.getProjectById.mockResolvedValue({ id: 'p1' });
+    mocks.routePackage.mockResolvedValue({ status: 200, body: { ok: true } });
+    mocks.resolveProjectRoleContext.mockReturnValue({
+      role: 'viewer', priority: 30, rolePriorities: { viewer: 30 }, grantedFeatures: ['core.execute'],
+      agentAccess: 'view', agentOwnership: {}, spendLimits: undefined, llmRateLimitRpm: undefined,
+    });
+  });
+
+  it('a shell ticket is narrowed to the demoted role; PAIRED: a stream ticket keeps its snapshot', async () => {
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, shellId: 'nrs-sh-1' });
+    expect((await ticketCall()).status).toBe(200);
+    expect(dispatchedSession()).toMatchObject({ grantedFeatures: ['core.execute'], priority: 30, agentAccess: 'view', role: 'viewer' });
+    mocks.routePackage.mockClear();
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, skillId: 'sk' });
+    expect((await ticketCall()).status).toBe(200);
+    expect(dispatchedSession()).toMatchObject({ grantedFeatures: ['core.execute', 'brain.write'], priority: 20, agentAccess: '*' });
+  });
+
+  it('a shell ticket of a user who must change their password is refused; PAIRED: a stream ticket of the same user is dispatched', async () => {
+    mocks.getUserById.mockResolvedValue({ id: 'u1', status: 'active', mustChangePassword: true });
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, shellId: 'nrs-sh-1' });
+    const refused = await ticketCall();
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ code: 'PASSWORD_CHANGE_REQUIRED' });
+    expect(mocks.routePackage).not.toHaveBeenCalled();
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, skillId: 'sk' });
+    expect((await ticketCall()).status).toBe(200);
+  });
+
+  it('the call audit names the command and the role it ran under (the narrowed one); PAIRED: a stream ticket logs its own', async () => {
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, shellId: 'nrs-sh-1' });
+    await ticketCall();
+    const row = () => mocks.writeAuditLog.mock.calls.map((c) => c[0]).find((r: { action: string }) => r.action === 'skill.session_call');
+    expect(row()?.details).toMatchObject({ role: 'viewer', shellId: 'nrs-sh-1' });
+    mocks.writeAuditLog.mockClear();
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, skillId: 'sk' });
+    await ticketCall();
+    expect(row()?.details).toMatchObject({ role: 'member' });
+    expect(row()?.details).not.toHaveProperty('shellId');
+  });
+
+  it('a shell ticket of a user who left the project is refused, and nothing is dispatched', async () => {
+    mocks.resolveProjectRoleContext.mockReturnValue({ role: undefined, priority: undefined, grantedFeatures: undefined });
+    mocks.tryResolveSessionTicket.mockResolvedValue({ kind: 'match', session: snapshot, shellId: 'nrs-sh-1' });
+    expect((await ticketCall()).status).toBe(403);
+    expect(mocks.routePackage).not.toHaveBeenCalled();
+  });
+});
+
 describe('catch-all — a user who must change their password reaches no package route', () => {
   beforeEach(() => {
     vi.clearAllMocks();

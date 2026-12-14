@@ -55,7 +55,7 @@ async function readHiddenFor(
   projectId: string,
   packageIds?: Iterable<string>,
 ): Promise<ReadHiddenResult> {
-  const plan = planReadFloor(getCommunityPackageRuntime().getSnapshot(), projectId, packageIds);
+  const plan = planReadFloor(getCommunityPackageRuntime().getSnapshot(), { projectId, agentId: session.agentId ?? '' }, packageIds);
   if (plan.packages.length === 0) return { view: NO_READ_HIDDEN, judged: true };
   try {
     const sourceRoots = (await getRuntime()).services.get('package-source-roots');

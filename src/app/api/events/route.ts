@@ -18,9 +18,10 @@
  *                      only, the client re-reads its own projected list)
  *   - `notifications` — this user's unread notification COUNTS changed in one of
  *                      their projects (host notification service; the payload is
- *                      `{ projectId, unread: { total, byDock } }` — numbers, never
- *                      a row; the client re-reads rows through the gated
- *                      `/api/notifications` route). Host-only: not a kernel
+ *                      `{ projectId, unread: { total, byDock }, open? }` — numbers
+ *                      and, for a new row whose app opens on arrival, that row's
+ *                      id; never a row or its `nav`: the client re-reads rows
+ *                      through the gated `/api/notifications` route). Host-only: not a kernel
  *                      `subscribeRealtime` channel.
  *   - `members`      — who is online changed in this project (host presence
  *                      registry; the payload is `{ projectId }` only, the client
@@ -64,6 +65,9 @@
  * deleted, sessions reset, removed from or archived out of this project) —
  * `server/host/principalRevocation.ts`; the client's reconnect then meets the
  * refused session producer.
+ * A package channel rides only where its package's code reaches this caller
+ * (`codeReachOf` ≠ `hidden`): a code package installed for one project never
+ * subscribes on another project's hub.
  * Package feeds come from the runtime channel contracts — the buses are resolved
  * through the bootstrapped package instances (the globalThis+Symbol.for anchors),
  * never re-`new`ed.
@@ -77,6 +81,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getRuntime } from '@/server/host/bootstrap';
+import { codeReachOf } from '@/server/host/builtinSlots';
 import { ensureCommunityRuntime, getCommunityPackageRuntime } from '@/server/packages/runtime';
 import { ensureProjectPackagesLoaded } from '@/server/packages/projectPackages';
 import { resolveSessionContext, SessionResolutionError } from '@/server/auth/resolveSessionContext';
@@ -180,9 +185,12 @@ export async function GET(req: NextRequest): Promise<Response> {
       }
 
       // Package channels retain their per-event scope gates. The declared
-      // entry feature is checked before any subscription or replay runs.
+      // entry feature, and the owning package's code reach for this caller,
+      // are checked before any subscription or replay runs.
+      const caller = { projectId: boundProjectId, userId: session.userId, ...(session.agentId ? { agentId: session.agentId } : {}) };
       for (const channel of core.channels()) {
         if (!rides(channel.channel) || !hasFeature(session, channel.feature)) continue;
+        if (codeReachOf(channel.packageId, caller) === 'hidden') continue;
         try {
           const unsubscribe = await channel.subscribe(session, { projectId: boundProjectId, agentIds, types },
             (name, payload) => send(channel.channel, name, payload));
@@ -208,8 +216,8 @@ export async function GET(req: NextRequest): Promise<Response> {
       // the user's projects (the switcher's per-row number).
       if (rides('notifications')) {
         unsubscribers.push(
-          onNotificationCounts(session.userId, ({ projectId: changed, unread }) =>
-            send('notifications', 'counts', { projectId: changed, unread }),
+          onNotificationCounts(session.userId, ({ projectId: changed, unread, open }) =>
+            send('notifications', 'counts', { projectId: changed, unread, ...(open ? { open } : {}) }),
           ),
         );
       }

@@ -72,3 +72,38 @@ export function resolveProjectRoleContext(
   if (project.agentOwnership) ctx.agentOwnership = project.agentOwnership;
   return ctx;
 }
+
+/**
+ * A stored snapshot narrowed by the member's CURRENT role — a background
+ * command's ticket answers to the caller it detached from, re-derived on every
+ * call, never to the permissions it started with. Only narrows: features are
+ * the intersection (`*` on one side = the other side), priority the weaker
+ * (lower = stronger), `agentAccess` the narrower, `rolePriorities` the live
+ * table. A non-member (no live role) is `null` ⇒ the caller denies.
+ */
+export function narrowToLiveRole(
+  snapshot: Pick<SessionContext, 'grantedFeatures' | 'priority' | 'agentAccess'>,
+  live: ProjectRoleContext,
+): Pick<ProjectRoleContext, 'role' | 'priority' | 'rolePriorities' | 'grantedFeatures' | 'agentAccess'> | null {
+  if (!live.role || !live.grantedFeatures || live.priority === undefined) return null;
+  const stored = snapshot.grantedFeatures ?? [];
+  const current = live.grantedFeatures;
+  const grantedFeatures = stored.includes('*') ? [...current]
+    : current.includes('*') ? [...stored]
+      : stored.filter((f) => current.includes(f));
+  return {
+    role: live.role,
+    priority: Math.max(snapshot.priority ?? live.priority, live.priority),
+    rolePriorities: live.rolePriorities,
+    grantedFeatures,
+    agentAccess: narrowerAgentAccess(snapshot.agentAccess ?? 'own', live.agentAccess ?? 'own'),
+  };
+}
+
+/** `*` ⊃ `own`, `*` ⊃ `view`; `own` and `view` meet at `view` (no write past the stored snapshot's reach). */
+function narrowerAgentAccess(a: '*' | 'own' | 'view', b: '*' | 'own' | 'view'): '*' | 'own' | 'view' {
+  if (a === b) return a;
+  if (a === '*') return b;
+  if (b === '*') return a;
+  return 'view';
+}

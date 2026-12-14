@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parsePrivateScopeRecord } from '../../../../../scripts/build/build-workspace.mjs';
-import { npmEnv, npmFlags, parsePrivateScopes } from '../npm';
+import { dependencyManifestOf, isLocalDependencySpec, npmEnv, npmFlags, parsePrivateScopes } from '../npm';
 import { linkSharedPeers, sharedPeers, unlinkSharedPeers } from '../peerLinks';
 
 const dirs: string[] = [];
@@ -27,7 +27,7 @@ describe('the npm child', () => {
 
   it('runs no package script, audits nothing, installs no peer, honours the release-age floor and reads no .npmrc of this machine', () => {
     const flags = npmFlags('https://registry.npmjs.org/', '/tmp/sb');
-    for (const flag of ['--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--min-release-age=1', '--registry=https://registry.npmjs.org/']) expect(flags).toContain(flag);
+    for (const flag of ['--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--install-strategy=nested', '--min-release-age=1', '--registry=https://registry.npmjs.org/']) expect(flags).toContain(flag);
     expect(flags.find((f) => f.startsWith('--userconfig='))).toBe('--userconfig=/tmp/sb/user.npmrc');
     expect(flags.find((f) => f.startsWith('--globalconfig='))).toBe('--globalconfig=/tmp/sb/global.npmrc');
   });
@@ -67,13 +67,14 @@ describe('peer links', () => {
     dirs.push(root);
     const hostCopy = join(root, 'host', 'kernel');
     mkdirSync(hostCopy, { recursive: true });
-    const pkg = join(root, 'rec', 'node_modules', '@acme', 'x');
-    mkdirSync(pkg, { recursive: true });
+    // One store folder: the package at its root, its dependencies in its own node_modules.
+    const pkg = join(root, 'rec');
+    mkdirSync(join(pkg, 'node_modules', 'ms'), { recursive: true });
     writeFileSync(join(pkg, 'package.json'), JSON.stringify({ peerDependencies: { kernel: '*', react: '*', absent: '*' } }));
     mkdirSync(join(root, 'rec', 'node_modules', 'kernel'), { recursive: true }); // an npm-made real copy
     symlinkSync(join(root, 'elsewhere'), join(root, 'rec', 'node_modules', 'react'), 'dir'); // a stale link
     const hostRoots: Record<string, string> = { kernel: hostCopy, react: hostCopy };
-    const peers = sharedPeers(join(root, 'rec'), ['@acme/x'], (name) => {
+    const peers = sharedPeers(pkg, (name) => {
       const found = hostRoots[name];
       if (!found) throw new Error('absent');
       return found;
@@ -87,9 +88,20 @@ describe('peer links', () => {
       expect(resolve(join(root, 'rec', 'node_modules'), readlinkSync(path))).toBe(hostCopy);
     }
     expect(linkSharedPeers(join(root, 'rec'), peers, 'linux')).toEqual({ linked: [], replaced: [] });
-    unlinkSharedPeers(join(root, 'rec'), ['kernel', 'react', '@acme/x']);
+    unlinkSharedPeers(join(root, 'rec'), ['kernel', 'react', 'ms']);
     expect(() => lstatSync(join(root, 'rec', 'node_modules', 'kernel'))).toThrow();
-    expect(lstatSync(pkg).isDirectory()).toBe(true);
+    expect(lstatSync(join(pkg, 'node_modules', 'ms')).isDirectory()).toBe(true);
     expect(lstatSync(hostCopy).isDirectory()).toBe(true);
+  });
+});
+
+describe('the dependency project the host writes', () => {
+  it('carries the dependency fields minus the bundled ones; nothing to install is null; a folder, link or workspace spec is local', () => {
+    expect(dependencyManifestOf({ dependencies: { a: '1.0.0', b: 'git+https://x/b.git' }, optionalDependencies: { c: '^2' }, bundleDependencies: ['b'] }))
+      .toEqual({ name: 'neuralis-dependencies', private: true, dependencies: { a: '1.0.0' }, optionalDependencies: { c: '^2' } });
+    expect(dependencyManifestOf({ dependencies: { a: '1' }, bundledDependencies: true })).toBeNull();
+    expect(dependencyManifestOf({})).toBeNull();
+    for (const spec of ['file:../x', 'git+file:///srv/r.git', 'link:./y', 'workspace:*', 'portal:z', './vendor/a', '/abs', '~/a', 'C:\\a']) expect(isLocalDependencySpec(spec), spec).toBe(true);
+    for (const spec of ['1.2.3', '^1', 'latest', 'npm:other@1', 'git+https://x/a.git', 'github:a/b', 'https://x/a.tgz']) expect(isLocalDependencySpec(spec), spec).toBe(false);
   });
 });

@@ -31,21 +31,21 @@ function root(overrides: Partial<PackageSourceRoot>): PackageSourceRoot {
 describe('selectFlaggedPackageRoots — the C2/R2b selection', () => {
   it('selects a project-scope, enabled folder whose whole source is a package folder, with its scope', () => {
     expect(selectFlaggedPackageRoots([root({})])).toEqual([
-      { kind: 'folder', dir: '/projects/p1/acme', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://' },
+      { source: 'acme', folder: 0, dir: '/projects/p1/acme', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://' },
     ]);
   });
 
   it('R2b — a user-scoped flagged source is INCLUDED, carrying its user scope', () => {
     const userScoped = root({ slug: 'pkg-alice', scope: { kind: 'user', userId: 'alice' } });
     expect(selectFlaggedPackageRoots([userScoped])).toEqual([
-      { kind: 'folder', dir: '/projects/p1/acme', ownerScope: { kind: 'user', userId: 'alice' }, plane: 'local', uriRoot: 'acme://' },
+      { source: 'pkg-alice', folder: 0, dir: '/projects/p1/acme', ownerScope: { kind: 'user', userId: 'alice' }, plane: 'local', uriRoot: 'acme://' },
     ]);
   });
 
   it('R2b — an agent-scoped flagged source is INCLUDED, carrying its agent scope', () => {
     const agentScoped = root({ slug: 'pkg-a1', scope: { kind: 'agent', userId: 'alice', agentId: 'a1' } });
     expect(selectFlaggedPackageRoots([agentScoped])).toEqual([
-      { kind: 'folder', dir: '/projects/p1/acme', ownerScope: { kind: 'agent', userId: 'alice', agentId: 'a1' }, plane: 'local', uriRoot: 'acme://' },
+      { source: 'pkg-a1', folder: 0, dir: '/projects/p1/acme', ownerScope: { kind: 'agent', userId: 'alice', agentId: 'a1' }, plane: 'local', uriRoot: 'acme://' },
     ]);
   });
 
@@ -55,8 +55,8 @@ describe('selectFlaggedPackageRoots — the C2/R2b selection', () => {
 
   it('scans each listed package folder under the source root, its uri root following', () => {
     expect(selectFlaggedPackageRoots([root({ packageFolders: ['tools/pkgs', 'skills'] })])).toEqual([
-      { kind: 'folder', dir: '/projects/p1/acme/tools/pkgs', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://tools/pkgs' },
-      { kind: 'folder', dir: '/projects/p1/acme/skills', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://skills' },
+      { source: 'acme', folder: 0, dir: '/projects/p1/acme/tools/pkgs', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://tools/pkgs' },
+      { source: 'acme', folder: 1, dir: '/projects/p1/acme/skills', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://skills' },
     ]);
   });
 
@@ -65,7 +65,7 @@ describe('selectFlaggedPackageRoots — the C2/R2b selection', () => {
   // every other device — the host never opens a remote device's folder.
   it('a device folder this host may open is scanned in place; another device\'s (an empty root) never is', () => {
     expect(selectFlaggedPackageRoots([root({ slug: 'laptop', plane: 'device', containerRoot: '/home/me/work', uriRoot: 'laptop://' })])).toEqual([
-      { kind: 'folder', dir: '/home/me/work', ownerScope: { kind: 'project' }, plane: 'device', uriRoot: 'laptop://' },
+      { source: 'laptop', folder: 0, dir: '/home/me/work', ownerScope: { kind: 'project' }, plane: 'device', uriRoot: 'laptop://' },
     ]);
     expect(selectFlaggedPackageRoots([root({ slug: 'remote', containerRoot: '', uriRoot: 'remote://' })])).toEqual([]);
   });
@@ -78,8 +78,12 @@ describe('selectFlaggedPackageRoots — the C2/R2b selection', () => {
     expect(selectFlaggedPackageRoots([root({ kind: 'brain', containerRoot: '' })])).toEqual([]);
   });
 
-  it('skips the default `packages` drop-zone (it follows its source from its fixed path)', () => {
-    expect(selectFlaggedPackageRoots([root({ slug: 'packages' })])).toEqual([]);
+  it('the project\'s `packages` source is a stored folder like any other: no slug of its own in the selection', () => {
+    expect(selectFlaggedPackageRoots([root({ slug: 'packages', uriRoot: 'packages://', containerRoot: '/projects/p1/_packages' })])).toEqual([
+      { source: 'packages', folder: 0, dir: '/projects/p1/_packages', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'packages://' },
+    ]);
+    // Control: the same source without a stored folder loads nothing (deny by default, the upgrade step writes it).
+    expect(selectFlaggedPackageRoots([root({ slug: 'packages', packageFolders: [] })])).toEqual([]);
   });
 
   it('skips a flagged source with an unresolved container root', () => {
@@ -93,8 +97,8 @@ describe('selectFlaggedPackageRoots — the C2/R2b selection', () => {
       root({ slug: 'b', containerRoot: '/p/b', enabled: false }),
     ]);
     expect(dirs).toEqual([
-      { kind: 'folder', dir: '/p/a', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://' },
-      { kind: 'folder', dir: '/p/alice', ownerScope: { kind: 'user', userId: 'alice' }, plane: 'local', uriRoot: 'acme://' },
+      { source: 'a', folder: 0, dir: '/p/a', ownerScope: { kind: 'project' }, plane: 'local', uriRoot: 'acme://' },
+      { source: 'pkg-alice', folder: 0, dir: '/p/alice', ownerScope: { kind: 'user', userId: 'alice' }, plane: 'local', uriRoot: 'acme://' },
     ]);
   });
 });
@@ -108,9 +112,8 @@ describe('selectDisabledPackageFolders — what a switched-off source lists', ()
     ]);
   });
 
-  it('skips the drop zone\'s own source, a folder with no root here (another device) and a folder that is not source-relative', () => {
+  it('skips a folder with no root here (another device) and a folder that is not source-relative', () => {
     expect(selectDisabledPackageFolders([
-      root({ slug: 'packages', enabled: false }),
       root({ slug: 'remote', enabled: false, containerRoot: '' }),
       root({ slug: 'bad', enabled: false, packageFolders: ['../escape'] }),
     ])).toEqual([]);

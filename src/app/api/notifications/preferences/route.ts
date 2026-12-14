@@ -21,6 +21,8 @@ import type { ProjectRecord } from '@/server/store/projectTypes';
 import { readNotificationPrefs, writeNotificationPrefs } from '@/server/notifications/notificationPrefs';
 import { isEventPackageVisible } from '@/server/notifications/materializer';
 import { resolveNotificationReader } from '@/server/notifications/notificationReader';
+import { callerDefinitionOf } from '@/server/packages/packageVisibility';
+import { isHostedName } from '@/server/host/builtinSlots';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,9 +41,12 @@ async function catalogFor(session: SessionContext, project: ProjectRecord): Prom
   const out: CatalogEntry[] = [];
   // One verdict per package, however many events it declares.
   const visible = new Map<string, Promise<boolean>>();
-  for (const { type, packageId, declaration } of events.declarations()) {
+  for (const { type, packageId, declaration: declared } of events.declarations()) {
     if (!visible.has(packageId)) visible.set(packageId, isEventPackageVisible(packageId, session, project));
     if (!(await visible.get(packageId))) continue;
+    // A hosted name declares per level: the caller's own level's text, and none it does not declare.
+    const declaration = isHostedName(packageId) ? callerDefinitionOf(packageId, session)?.events?.find((own) => own.id === declared.id) : declared;
+    if (!declaration) continue;
     if (!meetsRequires(session, declaration.requires)) continue;
     out.push({
       type,

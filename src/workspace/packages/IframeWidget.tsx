@@ -1,8 +1,8 @@
 'use client';
 
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { PackageTrust } from '@neuralis/package-system/contracts';
-import { externalFrameProfile, OPAQUE_FRAME_SANDBOX } from '@neuralis/package-system/client';
+import { externalFrameProfile, mountAppBridge, OPAQUE_FRAME_SANDBOX } from '@neuralis/package-system/client';
 import { useWorkspaceSession } from '../store/selectors';
 import {
   acquirePackageAssetScope,
@@ -94,6 +94,8 @@ export type IframeWidgetScopeEffectParams = IframeWidgetScopeDeps & {
   readonly agentId: string | null;
   /** Publishes the navigable src (`null` = keep the placeholder). */
   readonly setSrc: (src: string | null) => void;
+  /** Publishes the scope handle the app bridge relays (`null` = no bridge). */
+  readonly setHandle?: (handle: string | null) => void;
   /** Heartbeat 403/410 — the consumer starts a fresh document generation. */
   readonly onRevoked: () => void;
 };
@@ -108,8 +110,9 @@ export function runIframeWidgetScopeEffect(
 ): () => void {
   const {
     kind, absoluteUrl, packageId, surfaceId, fingerprint,
-    projectId, agentId, setSrc, onRevoked,
+    projectId, agentId, setSrc, setHandle, onRevoked,
   } = params;
+  setHandle?.(null);
 
   if (kind === 'absolute') {
     setSrc(absoluteUrl);
@@ -141,6 +144,7 @@ export function runIframeWidgetScopeEffect(
       }
       handle = acquired;
       setSrc(acquired.url);
+      setHandle?.(acquired.handle);
       unsubscribe = acquired.onRevoked(() => {
         // Fresh document generation: placeholder + re-acquire.
         if (!cancelled) onRevoked();
@@ -179,6 +183,14 @@ export const IframeWidget = memo(function IframeWidget({ title, source }: Iframe
   const { kind, absoluteUrl, packageId, surfaceId, fingerprint } = iframeWidgetScopeDeps(source);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(absoluteUrl);
   const [generation, setGeneration] = useState(0);
+  const [bridgeHandle, setBridgeHandle] = useState<string | null>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  // The app bridge: the frame's JSON-RPC requests, relayed with this viewer's session.
+  // The host calls no kernel HOOK while it renders, so the plain mount runs in a host effect.
+  useEffect(() => {
+    if (!bridgeHandle) return undefined;
+    return mountAppBridge({ getFrame: () => frameRef.current, handle: bridgeHandle });
+  }, [bridgeHandle]);
   const sandbox = iframeWidgetSandbox(source, typeof window === 'undefined' ? null : window.location.origin);
 
   useEffect(
@@ -191,6 +203,7 @@ export const IframeWidget = memo(function IframeWidget({ title, source }: Iframe
       projectId,
       agentId,
       setSrc: setResolvedSrc,
+      setHandle: setBridgeHandle,
       onRevoked: () => setGeneration((n) => n + 1),
     }),
     // PRIMITIVES ONLY — never the `source` object. See `IframeWidgetScopeDeps`:
@@ -211,6 +224,7 @@ export const IframeWidget = memo(function IframeWidget({ title, source }: Iframe
 
   return (
     <iframe
+      ref={frameRef}
       // A sandbox change applies only to a NEW browsing context.
       key={sandbox}
       title={title}

@@ -1,5 +1,12 @@
 /**
- * The npm, tar and private-scope pieces of the runtime package install.
+ * The npm, tar and private-scope pieces of the runtime package install. npm
+ * NEVER runs inside a package's tree: every run's `cwd` is a folder the host
+ * made and wrote (`dependencyManifestOf` — the package's dependency fields and
+ * nothing else), so no file the package ships steers npm — not its project
+ * `.npmrc` (whose `git=` would run a program `--ignore-scripts` does not
+ * cover), not a shipped `package-lock.json` / `npm-shrinkwrap.json`, not a
+ * `.git` or `.yarnrc`. The install moves the resulting `node_modules` into
+ * the package's own store folder.
  *
  * npm is the one that ships with the running Node (`npmCliFor(process.execPath)`
  * — the desktop bundle carries the Node archive's own npm, the Docker image's
@@ -23,7 +30,33 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { authoredBaseEnv, npmCliFor, tarCommand } from '@neuralis/package-system/paths';
+import { authoredBaseEnv, npmCliFor, privateScopeRecordPath, tarCommand } from '@neuralis/package-system/paths';
+
+/** A dependency spec naming a place on this machine (a folder, a link, a workspace, a `git+file:` repository) rather than a registry version or a remote git address. */
+export function isLocalDependencySpec(spec: string): boolean {
+  return /^(file|link|portal|workspace|git\+file):/.test(spec) || /^[./~\\]/.test(spec) || /^[A-Za-z]:[\\/]/.test(spec);
+}
+
+type DependencyFields = { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; bundleDependencies?: unknown; bundledDependencies?: unknown };
+
+/**
+ * The ONE npm project a package's dependencies are resolved (at the ask) and
+ * installed (at the approval) in: a `package.json` the HOST writes into a folder
+ * of its own, carrying the package's `dependencies` and `optionalDependencies`
+ * minus the ones it bundles (those ship in its own `node_modules`, hashed as its
+ * bytes). The same function at both steps: what the approver read is what npm
+ * installs. `null` when there is nothing to install.
+ */
+export function dependencyManifestOf(manifest: DependencyFields): { name: string; private: true; dependencies: Record<string, string>; optionalDependencies?: Record<string, string> } | null {
+  const bundled = manifest.bundleDependencies ?? manifest.bundledDependencies;
+  if (bundled === true) return null;
+  const skip = new Set(Array.isArray(bundled) ? bundled.filter((n): n is string => typeof n === 'string') : []);
+  const keep = (fields: Record<string, string> | undefined): Record<string, string> => Object.fromEntries(Object.entries(fields ?? {}).filter(([name]) => !skip.has(name)));
+  const dependencies = keep(manifest.dependencies);
+  const optional = keep(manifest.optionalDependencies);
+  if (Object.keys(dependencies).length === 0 && Object.keys(optional).length === 0) return null;
+  return { name: 'neuralis-dependencies', private: true, dependencies, ...(Object.keys(optional).length > 0 ? { optionalDependencies: optional } : {}) };
+}
 
 /** The image lane's floor (`OPERATOR_RELEASE_AGE_DAYS`): a registry version younger than a day is not installed. */
 export const RELEASE_AGE_DAYS = 1;
@@ -61,6 +94,9 @@ export function npmFlags(registry: string, sandbox: string): string[] {
     '--no-audit',
     '--no-fund',
     '--legacy-peer-deps',
+    // Each package's dependencies inside its own folder: its content hash covers them, and a
+    // confined shell reads one package's tree without another's.
+    '--install-strategy=nested',
     `--min-release-age=${RELEASE_AGE_DAYS}`,
     `--registry=${registry}`,
     `--cache=${join(sandbox, 'cache')}`,
@@ -113,8 +149,8 @@ export function npmFailureText(run: NpmRun): string {
 }
 
 /** The sha512 Subresource-Integrity string of a file's bytes — npm's own `integrity` format. */
-export async function sha512Integrity(path: string): Promise<string> {
-  return `sha512-${createHash('sha512').update(await readFile(path)).digest('base64')}`;
+export async function sha512Integrity(input: string | Buffer): Promise<string> {
+  return `sha512-${createHash('sha512').update(typeof input === 'string' ? await readFile(input) : input).digest('base64')}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -139,11 +175,8 @@ export function tarballText(tgz: string, member: string, platform: NodeJS.Platfo
 }
 
 // ---------------------------------------------------------------------------
-// The private-scope record (`<NEURALIS_HOME>/build/private-scopes.json`)
+// The private-scope record (`<NEURALIS_HOME>/app/config/private-scopes.json`)
 // ---------------------------------------------------------------------------
-
-/** The record's file name — the build's `PRIVATE_SCOPES_FILE`. */
-export const PRIVATE_SCOPES_FILE = 'private-scopes.json';
 
 const SCOPE_NAME = /^@[a-z0-9][a-z0-9._-]*$/i;
 
@@ -172,10 +205,10 @@ export function parsePrivateScopes(text: string): string[] {
 }
 
 /** The scopes this machine has seen served privately ([] without a record). Throws when a record exists that cannot be read. */
-export async function readRecordedPrivateScopes(home: string): Promise<string[]> {
+export async function readRecordedPrivateScopes(appRoot: string): Promise<string[]> {
   let text: string;
   try {
-    text = await readFile(join(home, 'build', PRIVATE_SCOPES_FILE), 'utf-8');
+    text = await readFile(privateScopeRecordPath(appRoot), 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new Error('the private-scope record cannot be read');

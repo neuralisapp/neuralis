@@ -1,6 +1,6 @@
 {
   "name": "neuralis",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Neuralis: a self-hosted, multi-agent, multiplayer AI workspace where people and agents share projects, files and tools, built around one package protocol",
   "license": "FSL-1.1-ALv2",
   "homepage": "https://neuralisapp.com",
@@ -44,6 +44,11 @@
     "DOCKERHUB.md",
     "maturity.json"
   ],
+  "neuralis": {
+    "id": "neuralis",
+    "name": "Neuralis",
+    "description": "The host itself, as a package of markdown only: the operator skill for the deployment it runs."
+  },
   "scripts": {
     "prepack": "node scripts/build/assert-no-machine-local-deps.mjs",
     "dev": "next dev --turbopack -p 3100",
@@ -56,7 +61,6 @@
     "neuralis:sync": "node --import tsx scripts/cli/registry.mts sync",
     "neuralis:update": "node --import tsx scripts/cli/registry.mts update",
     "neuralis:mount": "node --import tsx scripts/cli/registry.mts mount",
-    "neuralis:pkg": "node --import tsx scripts/cli/registry.mts pkg",
     "neuralis:user": "node --import tsx scripts/cli/registry.mts user",
     "neuralis:checkpoint": "node --import tsx scripts/cli/registry.mts checkpoint",
     "neuralis:backup": "node --import tsx scripts/cli/registry.mts backup",
@@ -72,12 +76,13 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@neuralis/admin": "0.4.2",
-    "@neuralis/agent-core": "0.4.2",
-    "@neuralis/brain-core": "0.4.2",
-    "@neuralis/machine-core": "0.4.2",
-    "@neuralis/package-system": "0.4.2",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@neuralis/admin": "0.4.3",
+    "@neuralis/agent-core": "0.4.3",
+    "@neuralis/brain-core": "0.4.3",
+    "@neuralis/machine-core": "0.4.3",
+    "@neuralis/package-system": "0.4.3",
     "@tailwindcss/oxide": "4.3.5",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
@@ -113,6 +118,7 @@
     "@hono/node-server": "^1.19.18 || ^2.1.6",
     "ip-address": "^10.7.4",
     "fast-uri": "^3.1.9",
+    "cross-spawn": "^7.1.1",
     "@qdrant/js-client-rest": {
       "undici": "^7.30.2"
     },

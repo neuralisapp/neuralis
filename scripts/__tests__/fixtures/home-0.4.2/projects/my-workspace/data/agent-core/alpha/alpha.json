@@ -1,0 +1,68 @@
+{
+  "id": "alpha",
+  "projectId": "my-workspace",
+  "userId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "name": "Alpha",
+  "slug": "alpha",
+  "config": {
+    "systemPrompt": {
+      "mode": "custom",
+      "custom": ""
+    },
+    "tools": {
+      "mode": "custom",
+      "selected": [
+        "compact_history",
+        "execute",
+        "fs_read",
+        "fs_list",
+        "fs_search",
+        "u01_registry_health"
+      ]
+    },
+    "packages": {
+      "overrides": {
+        "data://u01-market/plugins/u01-alpha-plugin?project=my-workspace&scope=project": {
+          "enabled": false
+        }
+      }
+    },
+    "settings": {},
+    "mcp": {
+      "servers": [
+        {
+          "serverId": "fixture-single",
+          "name": "Fixture Single",
+          "transport": "streamable-http",
+          "provenance": "user-added",
+          "scope": "user",
+          "url": "https://example.com/mcp",
+          "headers": {
+            "x-fixture": "u01"
+          },
+          "headerRefs": {
+            "x-api-key": "mcp.fixture-single.header.X_API_KEY"
+          }
+        },
+        {
+          "serverId": "fixture-shared",
+          "name": "Fixture Shared",
+          "transport": "streamable-http",
+          "provenance": "user-added",
+          "scope": "user",
+          "url": "https://example.com/mcp",
+          "headers": {
+            "x-fixture": "u01"
+          },
+          "headerRefs": {
+            "x-api-key": "mcp.fixture-shared.header.X_API_KEY"
+          }
+        }
+      ]
+    },
+    "appearance": {}
+  },
+  "createdAt": "2026-12-09T19:34:11.853Z",
+  "updatedAt": "2026-12-09T19:37:34.069Z",
+  "formatVersion": 3
+}

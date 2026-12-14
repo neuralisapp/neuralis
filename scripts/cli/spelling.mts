@@ -47,7 +47,7 @@ export function insideImage(layout: InstallLayout): boolean {
   return layout === 'container' || layout === 'image';
 }
 
-/** `verb` is the verb and its arguments, e.g. `pkg remove <name>`. */
+/** `verb` is the verb and its arguments, e.g. `mount remove <slug>`. */
 export function spellOn(layout: InstallLayout, verb: string): string {
   if (layout === 'folder' || layout === 'clone') return `npx neuralis ${verb}`;
   if (layout === 'monorepo') return `pnpm neuralis:${verb}`;

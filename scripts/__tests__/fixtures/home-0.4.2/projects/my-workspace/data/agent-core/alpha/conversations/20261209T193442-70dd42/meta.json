@@ -1,0 +1,32 @@
+{
+  "id": "20261209T193442-70dd42",
+  "userId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "projectId": "my-workspace",
+  "agentId": "alpha",
+  "title": "u01 fixture conversation",
+  "participantUserIds": [
+    "60b33cb1-8c45-4508-97a3-6ab2a1933db9"
+  ],
+  "createdAt": "2026-12-09T19:34:42.972Z",
+  "updatedAt": "2026-12-09T19:34:58.132Z",
+  "formatVersion": 2,
+  "settings": {
+    "summaryModelId": "gpt-6-luna"
+  },
+  "lastTurn": {
+    "state": "complete",
+    "userId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+    "at": "2026-12-09T19:34:58.132Z"
+  },
+  "derived": {
+    "sessionCount": 1,
+    "lastContextTokens": 0,
+    "lastModelId": "",
+    "lastContextWindowMax": 0,
+    "changesAdded": 0,
+    "changesRemoved": 0,
+    "changesFiles": 0,
+    "actionsCount": 0,
+    "delegateCount": 0
+  }
+}

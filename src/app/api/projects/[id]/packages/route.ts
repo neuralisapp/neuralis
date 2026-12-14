@@ -8,7 +8,7 @@
  * `listProjectPackageRows` behind the FRESH `canManagePackages` floor, which
  * the admin `project-packages` route reaches for the CLI and an agent's
  * session; this route is its cookie door, so a role holding the governance
- * flag without `packages.manage` keeps the same reach as at the action routes.
+ * flag without `project.packages` keeps the same reach as at the action routes.
  */
 
 import { NextRequest, NextResponse } from 'next/server';

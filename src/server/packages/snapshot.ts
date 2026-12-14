@@ -20,6 +20,7 @@ import { getPackageRuntimeManager } from './PackageRuntimeManager';
 // helpers). This file only composes the ladder over the snapshot arrays.
 import {
   hasRequiredFeatures,
+  hostedCallerLevels,
   isDockEntryGranted,
   matchesHost,
   passesBaseAccessFeature,
@@ -238,13 +239,20 @@ function normalizeUiEntry(
 }
 
 function buildScopedSnapshot(scope: SnapshotScope, grantedFeatures?: string[]): PackageRuntimeSnapshot {
-  const base = getService().getFullSnapshot();
   const registry = getCommunityPackageRegistry();
   const loader = getPackageRuntimeManager().getLoader();
+  // Step 0: a hosted name at the caller's OWN level — its definition and its
+  // rows, swapped in place before any ladder step (kernel `applyReadFloor`).
+  // A hosted name no level of which reaches the caller is hidden whole.
+  const { levels, unreached } = hostedCallerLevels(registry.listPackages(), scope);
+  const full = getService().getFullSnapshot();
+  const base = levels.size > 0 || unreached.size > 0 ? applyReadFloor(full, { hiddenPackageIds: unreached, hiddenFileKeys: new Set(), variants: levels }) : full;
 
   // Step 1: filter by host (shared ladder — `packageVisibility.matchesHost`)
   let visibleDefinitions = registry
     .listPackages()
+    .filter((definition) => !unreached.has(definition.id))
+    .map((definition) => levels.get(definition.id)?.definition ?? definition)
     .filter((definition) => matchesHost(definition, scope.host));
 
   // Step 2 + 2b: filter by projectId (builtins ∪ this project's packages) and
@@ -258,8 +266,8 @@ function buildScopedSnapshot(scope: SnapshotScope, grantedFeatures?: string[]): 
   // A package is hidden if its manifest `requires.accessFeature` OR the project
   // override attaches a feature the caller does not hold. `grantedFeatures`
   // undefined ⇒ unscoped admin view ⇒ no gate (matches `hasRequiredFeatures`).
-  // The override map is manifest-id-keyed; the shared `resolveOverrideFeature`
-  // translates namespaced→manifest (split-brain guard, see packageVisibility).
+  // The override map is keyed by the exact runtime instance id
+  // (`resolveOverrideFeature`); the authored manifest gate stays separate.
   if (grantedFeatures) {
     visibleDefinitions = visibleDefinitions.filter((definition) =>
       passesBaseAccessFeature(definition, grantedFeatures, resolveOverrideFeature(scope, definition.id)),
@@ -397,16 +405,16 @@ function isUiEntryGranted(
 
 function sanitizePackageDiagnostic(message: string): string {
   if (!message) return 'Package runtime is unavailable';
-  // Copy 3 of the FOUR-copy partial-reason union (kernel `PackagePartialReason`
+  // Copy 3 of the FIVE-copy partial-reason union (kernel `PackagePartialReason`
   // is the source). A reason MISSING from this allow-list is silently replaced
   // by the generic string below, so the operator is told the package failed and
   // never told why — add every new reason here in the same change.
   if (
-    message === 'build-missing' ||
     message === 'runtime-unavailable' ||
     message === 'untrusted-node' ||
     message === 'untrusted-mcp' ||
-    message === 'device-offline'
+    message === 'device-offline' ||
+    message === 'source-offline'
   ) return message;
   return 'Package runtime failed. Check server logs for details.';
 }

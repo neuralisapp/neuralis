@@ -214,7 +214,7 @@ export class PlatformConfigStore {
     }
 
     const overrides = this.readOverrides();
-    if (key in overrides && overrides[key] !== undefined) {
+    if (Object.hasOwn(overrides, key) && overrides[key] !== undefined) {
       return overrides[key];
     }
 
@@ -231,7 +231,7 @@ export class PlatformConfigStore {
   /** Where a key's effective value comes from (admin display). */
   private valueSource(schema: RegisteredConfigSetting): ConfigValueSource {
     const overrides = this.readOverrides();
-    if (schema.key in overrides && overrides[schema.key] !== undefined) return 'override';
+    if (Object.hasOwn(overrides, schema.key) && overrides[schema.key] !== undefined) return 'override';
     if (schema.envFallback) {
       const envVal = process.env[schema.envFallback];
       if (envVal !== undefined && envVal !== '') return 'env';
@@ -245,28 +245,7 @@ export class PlatformConfigStore {
     if (!schema) throw new ConfigPatchError('unknown_key', `Unknown config key: ${key}`);
     if (schema.editable === false) throw new ConfigPatchError('read_only', `Config key ${key} is read-only`);
 
-    // Validate value type matches schema
-    const coerced = coerceAndValidate(value, schema.type);
-    if (coerced === undefined) {
-      throw new ConfigPatchError(
-        'invalid_value',
-        `Invalid value for ${key}: expected ${schema.type}, got ${typeof value}`,
-      );
-    }
-    if (schema.type === 'number' && typeof coerced === 'number') {
-      if (schema.min !== undefined && coerced < schema.min) {
-        throw new ConfigPatchError(
-          'invalid_value',
-          `Invalid value for ${key}: ${coerced} is below the minimum ${schema.min}`,
-        );
-      }
-      if (schema.max !== undefined && coerced > schema.max) {
-        throw new ConfigPatchError(
-          'invalid_value',
-          `Invalid value for ${key}: ${coerced} is above the maximum ${schema.max}`,
-        );
-      }
-    }
+    const coerced = validateConfigValue(key, schema, value);
 
     const overrides = { ...this.readOverridesForWrite(), [key]: coerced };
     this.writeAtomic(overrides);
@@ -286,7 +265,7 @@ export class PlatformConfigStore {
     if (schema.editable === false) throw new ConfigPatchError('read_only', `Config key ${key} is read-only`);
     const overrides = this.readOverridesForWrite();
     this.cache = overrides;
-    if (!(key in overrides)) return;
+    if (!Object.hasOwn(overrides, key)) return;
     const next = { ...overrides };
     delete next[key];
     this.writeAtomic(next);
@@ -304,7 +283,7 @@ export class PlatformConfigStore {
     key: string;
     label: string;
     description: string;
-    value: string | number | boolean;
+    value: string | number | boolean | string[];
     type: 'string' | 'number' | 'boolean';
     editable: boolean;
     category: string;
@@ -312,6 +291,9 @@ export class PlatformConfigStore {
     valueSource: ConfigValueSource;
     min?: number;
     max?: number;
+    options?: string[];
+    multiple?: true;
+    format?: 'directory' | 'file';
   }> {
     return [...this.registry.values()]
       .filter((schema) => schema.type !== 'json')
@@ -320,7 +302,7 @@ export class PlatformConfigStore {
         key: schema.key,
         label: schema.label,
         description: schema.description ?? '',
-        value: this.get(schema.key) as string | number | boolean,
+        value: this.get(schema.key) as string | number | boolean | string[],
         type: schema.type as 'string' | 'number' | 'boolean',
         editable: schema.editable !== false,
         category: schema.category,
@@ -328,6 +310,9 @@ export class PlatformConfigStore {
         valueSource: this.valueSource(schema),
         ...(schema.min !== undefined ? { min: schema.min } : {}),
         ...(schema.max !== undefined ? { max: schema.max } : {}),
+        ...(schema.options !== undefined ? { options: [...schema.options] } : {}),
+        ...(schema.multiple ? { multiple: true as const } : {}),
+        ...(schema.format !== undefined ? { format: schema.format } : {}),
       }));
   }
 
@@ -415,6 +400,53 @@ export function resetPlatformConfigStore(): void {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * A declared key's value checked against its declaration: the type (coerced), a
+ * number's bounds, a string's `options`, a `multiple` value as an array of strings
+ * each checked alone, a `format` path as absolute (POSIX `/…` or Windows `C:\…`,
+ * `\\server\share`; lexical, nothing is opened) — the ONE check the platform Config
+ * PATCH and a package row's config write share. Throws {@link ConfigPatchError} `invalid_value`.
+ */
+export function validateConfigValue(key: string, schema: Pick<PackageConfigSetting, 'type' | 'min' | 'max' | 'options' | 'multiple' | 'format'>, value: unknown): unknown {
+  if (schema.multiple === true) {
+    if (!Array.isArray(value) || !value.every((v) => typeof v === 'string')) {
+      throw new ConfigPatchError('invalid_value', `Invalid value for ${key}: expected a list of strings`);
+    }
+    return value.map((v) => validateConfigValue(key, { type: 'string', options: schema.options, format: schema.format }, v));
+  }
+  const coerced = coerceAndValidate(value, schema.type);
+  if (coerced === undefined) {
+    throw new ConfigPatchError(
+      'invalid_value',
+      `Invalid value for ${key}: expected ${schema.type}, got ${typeof value}`,
+    );
+  }
+  if (schema.type === 'number' && typeof coerced === 'number') {
+    if (schema.min !== undefined && coerced < schema.min) {
+      throw new ConfigPatchError(
+        'invalid_value',
+        `Invalid value for ${key}: ${coerced} is below the minimum ${schema.min}`,
+      );
+    }
+    if (schema.max !== undefined && coerced > schema.max) {
+      throw new ConfigPatchError(
+        'invalid_value',
+        `Invalid value for ${key}: ${coerced} is above the maximum ${schema.max}`,
+      );
+    }
+  }
+  if (typeof coerced === 'string' && schema.options !== undefined && !schema.options.includes(coerced)) {
+    throw new ConfigPatchError('invalid_value', `Invalid value for ${key}: one of ${schema.options.join(' | ')}`);
+  }
+  if (typeof coerced === 'string' && schema.format !== undefined && !ABSOLUTE_PATH.test(coerced)) {
+    throw new ConfigPatchError('invalid_value', `Invalid value for ${key}: an absolute ${schema.format} path (/… or C:\\…)`);
+  }
+  return coerced;
+}
+
+/** An absolute path, POSIX or Windows (drive or UNC), with no NUL — a lexical check only. */
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)[^\0]*$/;
 
 /** Validate and coerce a value for patch(). Returns undefined if invalid. */
 function coerceAndValidate(value: unknown, type: 'number' | 'string' | 'boolean' | 'json'): unknown {

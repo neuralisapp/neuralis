@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "agent": "alpha",
+  "model": "gpt-6-luna",
+  "task": "Summarize the fixture notes.",
+  "maxSteps": 8,
+  "timeoutMs": 600000,
+  "allowedToolNames": [
+    "compact_history",
+    "fs_read"
+  ],
+  "disabledPackageIds": [
+    "u01-upload-tool"
+  ],
+  "scopeHiddenPackageIds": [],
+  "delegateDepth": 1
+}

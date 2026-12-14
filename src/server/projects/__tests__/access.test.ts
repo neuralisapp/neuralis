@@ -97,15 +97,17 @@ describe('project access helpers', () => {
     expect(parsed.error).toBe('Project name must not be empty');
   });
 
-  it('allows package management for canManageRoles, wildcard, or packages.manage', () => {
+  it('allows package management for canManageRoles, wildcard, or project.packages', () => {
     expect(canManagePackages(access('member', { canManageRoles: true }))).toBe(true);
     expect(canManagePackages(access('member', { grantedFeatures: ['*'] }))).toBe(true);
-    expect(canManagePackages(access('member', { grantedFeatures: ['packages.manage'] }))).toBe(true);
+    expect(canManagePackages(access('member', { grantedFeatures: ['project.packages'] }))).toBe(true);
+    // A member's own-scope right is no project package management.
+    expect(canManagePackages(access('member', { grantedFeatures: ['user.packages'] }))).toBe(false);
     expect(canManagePackages(access('member'))).toBe(false);
   });
 
   it('keeps role management narrower than wildcard package grants', () => {
-    expect(canManageProjectRoles(access('member', { grantedFeatures: ['packages.manage'] }))).toBe(false);
+    expect(canManageProjectRoles(access('member', { grantedFeatures: ['project.packages'] }))).toBe(false);
     expect(canManageProjectRoles(access('member', { canManageRoles: true }))).toBe(true);
   });
 
@@ -273,8 +275,8 @@ describe('project access helpers', () => {
   });
 
   it('hasProjectFeature matches the canonical hasFeature predicate (no second copy)', () => {
-    for (const granted of [[], ['packages.manage'], ['*'], ['other']]) {
-      for (const feature of ['packages.manage', 'other', '*']) {
+    for (const granted of [[], ['project.packages'], ['*'], ['other']]) {
+      for (const feature of ['project.packages', 'other', '*']) {
         expect(hasProjectFeature({ grantedFeatures: granted } as ProjectAccessContext['role'], feature)).toBe(
           hasFeature({ grantedFeatures: granted }, feature),
         );

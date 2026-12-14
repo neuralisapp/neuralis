@@ -52,8 +52,13 @@ import { getEnv } from '../config/env';
  * package overrides included (v4, role-grant revision 21), then an agent
  * level on every stored role that names none (v5, role-grant revision 22),
  * then one feature id per right on every stored role, package grant list and
- * access override (v6, role-grant revision 23 — `roleGrantFormatLockstep.test.ts`).
- * Each step stamps the revision IT
+ * access override (v6, role-grant revision 23), then `mcp.manage` on the stored
+ * admin role (v7, revision 24), then `project.packages` for `packages.manage`
+ * everywhere it is stored and `user.packages` on the stored builtin admin,
+ * manager and member roles (v8, revision 25 — `roleGrantFormatLockstep.test.ts`),
+ * then the catalogue entries of a source root: every stored setting of a
+ * root's whole-folder id copied onto each entry id that now replaces it (v9,
+ * no role-grant change). Each step stamps the revision IT
  * produces, never the live one.
  */
 export const PROJECT_UPGRADE_STEPS = {
@@ -62,25 +67,50 @@ export const PROJECT_UPGRADE_STEPS = {
   features: { to: 4, id: 'two-word-features-v1' },
   agents: { to: 5, id: 'written-role-agents-v1' },
   features2: { to: 6, id: 'written-role-features-v1' },
+  mcpManage: { to: 7, id: 'written-role-mcp-manage-v1' },
+  projectPackages: { to: 8, id: 'written-role-project-packages-v1' },
+  sourceEntries: { to: 9, id: 'source-catalogue-entries-v1' },
+} as const;
+
+/**
+ * `neuralis/runtime-packages`' offline chain: v1 is its first format
+ * (`runtime-packages-1-root` moves an older home's `app/packages` to
+ * `<home>/packages`; an existing ledger without this kind refuses to boot until
+ * it ran), v2 names every installed package `<name>@<origin>`
+ * (`package-instance-v3`: record v2 with `origin` and `dir`, the stored trees
+ * under `packages/cache/`, and every data folder and stored id re-keyed to it),
+ * v3 is ONE path for every installed package (`runtime-packages-single-path-v1`:
+ * record v3 without the shared folder hash, each code package moved from the shared
+ * npm folder into its own `packages/cache/<dir>` with its own dependencies, the
+ * shared `package.json`/`package-lock.json`/`tarballs/`/`node_modules/` gone).
+ */
+export const RUNTIME_PACKAGES_UPGRADE_STEPS = {
+  root: { to: 1, id: 'runtime-packages-1-root' },
+  instance: { to: 2, id: 'package-instance-v3' },
+  singlePath: { to: 3, id: 'runtime-packages-single-path-v1' },
 } as const;
 
 /** Kind name → declaration. The version is the on-disk format this build reads and writes. */
 export const HOST_DATA_FORMATS = {
   project: {
     kind: 'neuralis/project',
-    version: 6,
+    version: 9,
     files: ['app/projects'],
-    upgrade: [PROJECT_UPGRADE_STEPS.identity, PROJECT_UPGRADE_STEPS.device, PROJECT_UPGRADE_STEPS.features, PROJECT_UPGRADE_STEPS.agents, PROJECT_UPGRADE_STEPS.features2],
+    upgrade: [PROJECT_UPGRADE_STEPS.identity, PROJECT_UPGRADE_STEPS.device, PROJECT_UPGRADE_STEPS.features, PROJECT_UPGRADE_STEPS.agents, PROJECT_UPGRADE_STEPS.features2, PROJECT_UPGRADE_STEPS.mcpManage, PROJECT_UPGRADE_STEPS.projectPackages, PROJECT_UPGRADE_STEPS.sourceEntries],
   },
   projectPurged: { kind: 'neuralis/project-purged', version: 1, files: ['app/projects-purged'] },
   user: { kind: 'neuralis/user', version: 1, files: ['app/users'] },
   invite: { kind: 'neuralis/invite', version: 1, files: ['app/invites'] },
   // v2: every blob opens under the key file + salt file alone (no NEXTAUTH_SECRET or static-salt
   // fallback); raised by the `credential-key-v2` upgrade, whose dry run names any blob that does not.
+  // v3: every stored outbound MCP grant carries the server address it is bound to where the data
+  // names exactly one (`mcp-token-binding-v1`); the runtime never guesses a missing binding.
+  // v4: an own MCP sign-in is kept per user AND per project and level (`mcp.<server>.own.<project>.…`);
+  // `mcp-token-per-project-v1` moves an older one to the one row it can belong to.
   credential: {
     kind: 'neuralis/credential',
-    version: 2,
-    upgrade: { mode: 'offline', id: 'credential-key-v2' },
+    version: 4,
+    upgrade: [{ to: 2, id: 'credential-key-v2' }, { to: 3, id: 'mcp-token-binding-v1' }, { to: 4, id: 'mcp-token-per-project-v1' }],
     files: [
       'app/credentials/global',
       'app/credentials/users',
@@ -112,6 +142,23 @@ export const HOST_DATA_FORMATS = {
     version: 2,
     upgrade: { mode: 'offline', id: 'platform-config-v2' },
     files: ['app/config/platform.json'],
+  },
+  // The runtime package record (`packages.lock.json`) and the bytes it vouches for (`<home>/packages/cache`).
+  // Its offline chain: `RUNTIME_PACKAGES_UPGRADE_STEPS`.
+  runtimePackages: {
+    kind: 'neuralis/runtime-packages',
+    version: 3,
+    upgrade: [RUNTIME_PACKAGES_UPGRADE_STEPS.root, RUNTIME_PACKAGES_UPGRADE_STEPS.instance, RUNTIME_PACKAGES_UPGRADE_STEPS.singlePath],
+    files: ['app/config/packages.lock.json', 'app/config/package-allow-list.json', 'packages'],
+  },
+  // The private-scope record (`privateScopeRecordPath`), read by the running host. v1 is its first format,
+  // raised OFFLINE (`private-scopes-to-config-v1` moves it from `<home>/build`, where only the image build
+  // saw it): an existing ledger without this kind refuses to boot until that step ran.
+  privateScopes: {
+    kind: 'neuralis/private-scopes',
+    version: 1,
+    upgrade: { mode: 'offline', id: 'private-scopes-to-config-v1' },
+    files: ['app/config/private-scopes.json'],
   },
   auditLog: { kind: 'neuralis/audit-log', version: 1, files: [] },
   routeLog: { kind: 'neuralis/route-log', version: 1, files: [] },

@@ -95,12 +95,12 @@ describe('newer data stops the boot and names the way back', () => {
   it('kind + both versions + the newest checkpoint + the exact restore command; nothing is written', async () => {
     writeFileSync(join(appRoot, 'config', 'platform.json'), '{}');
     const cp = await createCheckpoint(home, { label: 'before-upgrade', files: ['app/config/platform.json'] });
-    writeFileSync(ledgerPath, JSON.stringify({ 'neuralis/project': { version: 7, raisedAt: 'x' } }));
+    writeFileSync(ledgerPath, JSON.stringify({ 'neuralis/project': { version: HOST_DATA_FORMATS.project.version + 1, raisedAt: 'x' } }));
     const before = readFileSync(ledgerPath, 'utf-8');
 
     const refusal = claimHostDataFormats();
     // The version this build reads is the declaration's — the chain's last step, never a literal here.
-    await expect(refusal).rejects.toThrow(`neuralis/project v7 (this build reads v${HOST_DATA_FORMATS.project.version})`);
+    await expect(refusal).rejects.toThrow(`neuralis/project v${HOST_DATA_FORMATS.project.version + 1} (this build reads v${HOST_DATA_FORMATS.project.version})`);
     await expect(refusal).rejects.toThrow(new RegExp(`Newest checkpoint: ${cp.id}`));
     await expect(refusal).rejects.toThrow(`npx neuralis checkpoint restore ${cp.id}`);
     await expect(refusal).rejects.toThrow('(an image-only folder: `neuralis checkpoint restore ');
@@ -117,7 +117,7 @@ describe('newer data stops the boot and names the way back', () => {
   it('the boot claim never raises: a kind behind its code version refuses naming the upgrade command, with no checkpoint', async () => {
     mkdirSync(join(appRoot, 'credentials', 'global'), { recursive: true });
     writeFileSync(join(appRoot, 'credentials', 'global', 'llm.x.enc.json'), '{}');
-    writeFileSync(ledgerPath, JSON.stringify({ 'neuralis/project': { version: 1, raisedAt: 'x' }, 'neuralis/credential': { version: 2, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' }, 'neuralis/session-secret': { version: 1, raisedAt: 'x' } }));
+    writeFileSync(ledgerPath, JSON.stringify({ 'neuralis/project': { version: 1, raisedAt: 'x' }, 'neuralis/credential': { version: HOST_DATA_FORMATS.credential.version, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' }, 'neuralis/session-secret': { version: 1, raisedAt: 'x' }, 'neuralis/runtime-packages': { version: HOST_DATA_FORMATS.runtimePackages.version, raisedAt: 'x' }, 'neuralis/private-scopes': { version: 1, raisedAt: 'x' } }));
     const before = readFileSync(ledgerPath, 'utf-8');
 
     await expect(claimHostDataFormats()).rejects.toMatchObject({ reason: 'upgrade_required', kinds: ['neuralis/project'] });
@@ -126,10 +126,37 @@ describe('newer data stops the boot and names the way back', () => {
   });
 
   it('a ledger that has never seen the session secret kind refuses until `session-secret-v1` ran; one that has, claims (the paired control)', async () => {
-    const current = { 'neuralis/project': { version: HOST_DATA_FORMATS.project.version, raisedAt: 'x' }, 'neuralis/credential': { version: 2, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' } };
+    const current = { 'neuralis/project': { version: HOST_DATA_FORMATS.project.version, raisedAt: 'x' }, 'neuralis/credential': { version: HOST_DATA_FORMATS.credential.version, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' }, 'neuralis/runtime-packages': { version: HOST_DATA_FORMATS.runtimePackages.version, raisedAt: 'x' }, 'neuralis/private-scopes': { version: 1, raisedAt: 'x' } };
     writeFileSync(ledgerPath, JSON.stringify(current));
     await expect(claimHostDataFormats()).rejects.toMatchObject({ reason: 'upgrade_required', kinds: ['neuralis/session-secret'] });
     writeFileSync(ledgerPath, JSON.stringify({ ...current, 'neuralis/session-secret': { version: 1, raisedAt: 'x' } }));
+    resetDataFormatsForTesting();
+    declareDataFormats(Object.values(HOST_DATA_FORMATS));
+    await expect(claimHostDataFormats()).resolves.toBeDefined();
+  });
+
+  it('a home whose installed packages are still `installed://` (v1) or in the shared npm folder (v2) refuses to boot until `runtime-packages-single-path-v1` ran; at v3 it claims (the paired control)', async () => {
+    const current = { 'neuralis/project': { version: HOST_DATA_FORMATS.project.version, raisedAt: 'x' }, 'neuralis/credential': { version: HOST_DATA_FORMATS.credential.version, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' }, 'neuralis/session-secret': { version: 1, raisedAt: 'x' }, 'neuralis/private-scopes': { version: 1, raisedAt: 'x' } };
+    for (const version of [1, 2]) {
+      resetDataFormatsForTesting();
+      declareDataFormats(Object.values(HOST_DATA_FORMATS));
+      writeFileSync(ledgerPath, JSON.stringify({ ...current, 'neuralis/runtime-packages': { version, raisedAt: 'x' } }));
+      const before = readFileSync(ledgerPath, 'utf-8');
+      await expect(claimHostDataFormats(), `v${version}`).rejects.toMatchObject({ reason: 'upgrade_required', kinds: ['neuralis/runtime-packages'] });
+      expect(readFileSync(ledgerPath, 'utf-8')).toBe(before);
+    }
+    expect(HOST_DATA_FORMATS.runtimePackages.upgrade.at(-1)).toEqual({ to: 3, id: 'runtime-packages-single-path-v1' });
+    writeFileSync(ledgerPath, JSON.stringify({ ...current, 'neuralis/runtime-packages': { version: 3, raisedAt: 'x' } }));
+    resetDataFormatsForTesting();
+    declareDataFormats(Object.values(HOST_DATA_FORMATS));
+    await expect(claimHostDataFormats()).resolves.toBeDefined();
+  });
+
+  it('a ledger that has never seen the private-scope record kind refuses until `private-scopes-to-config-v1` ran; one that has, claims (the paired control)', async () => {
+    const current = { 'neuralis/project': { version: HOST_DATA_FORMATS.project.version, raisedAt: 'x' }, 'neuralis/credential': { version: HOST_DATA_FORMATS.credential.version, raisedAt: 'x' }, 'neuralis/platform-config': { version: 2, raisedAt: 'x' }, 'neuralis/session-secret': { version: 1, raisedAt: 'x' }, 'neuralis/runtime-packages': { version: HOST_DATA_FORMATS.runtimePackages.version, raisedAt: 'x' } };
+    writeFileSync(ledgerPath, JSON.stringify(current));
+    await expect(claimHostDataFormats()).rejects.toMatchObject({ reason: 'upgrade_required', kinds: ['neuralis/private-scopes'] });
+    writeFileSync(ledgerPath, JSON.stringify({ ...current, 'neuralis/private-scopes': { version: 1, raisedAt: 'x' } }));
     resetDataFormatsForTesting();
     declareDataFormats(Object.values(HOST_DATA_FORMATS));
     await expect(claimHostDataFormats()).resolves.toBeDefined();

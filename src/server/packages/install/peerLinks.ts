@@ -3,15 +3,15 @@
  *
  * A record package imports the platform packages it declares as PEERS
  * (`@neuralis/package-system`, `@neuralis/agent-core`, React, …) by bare name,
- * which Node resolves by walking up from the package's real path — into
- * `<record>/node_modules/`. Before the loader imports anything, each such peer
- * there is made a link (Windows: a directory junction, which needs no
+ * which Node resolves by walking up from the package's real path — into its
+ * own store folder's `node_modules/` (`<home>/packages/cache/<dir>/node_modules/`).
+ * Before the loader imports anything, each such peer there is made a link (Windows: a directory junction, which needs no
  * privilege) to the REAL path of the host's own copy, so Node lands on the very
  * module records the host already loaded: one kernel, one React, one store.
  * The links are DERIVED at every start — the host's tree is `/neuralis` in the
  * image, the desktop bundle's `host/`, a clone's `neuralis/` — and never stored
  * as truth; an npm-made copy found where a link belongs is replaced. Discovery
- * itself never follows a link: it reads the record's lines (`builtinSlots.ts`).
+ * itself never follows a link: it reads the record's rows (`builtinSlots.ts`).
  *
  * Cost per start: one manifest read per installed package, one lstat (+ a
  * readlink) per peer, a symlink only where one is missing or stale — no
@@ -32,22 +32,18 @@ function readManifest(path: string): Manifest | null {
 }
 
 /**
- * The peers the record's packages declare that the host can provide, each with
+ * The peers one package tree declares that the host can provide, each with
  * the real path of the host's copy. `resolveHost(name)` answers the host's root
  * of a dependency or throws; a peer the host lacks is left out here (the
  * install refuses such a package before it is recorded).
  */
-export function sharedPeers(recordRoot: string, installedIds: Iterable<string>, resolveHost: (name: string) => string): Map<string, string> {
+export function sharedPeers(tree: string, resolveHost: (name: string) => string): Map<string, string> {
   const peers = new Map<string, string>();
-  for (const id of installedIds) {
-    const manifest = readManifest(join(recordRoot, 'node_modules', id, 'package.json'));
-    for (const peer of Object.keys(manifest?.peerDependencies ?? {})) {
-      if (peers.has(peer)) continue;
-      try {
-        peers.set(peer, realpathSync(resolveHost(peer)));
-      } catch {
-        /* not the host's to provide */
-      }
+  for (const peer of Object.keys(readManifest(join(tree, 'package.json'))?.peerDependencies ?? {})) {
+    try {
+      peers.set(peer, realpathSync(resolveHost(peer)));
+    } catch {
+      /* not the host's to provide */
     }
   }
   return peers;
@@ -72,12 +68,12 @@ function removeLink(path: string): void {
   }
 }
 
-/** Make every peer a link to the host's copy. Returns what changed, by peer name. */
-export function linkSharedPeers(recordRoot: string, peers: ReadonlyMap<string, string>, platform: NodeJS.Platform = process.platform): { linked: string[]; replaced: string[] } {
+/** Make every peer of `tree` a link to the host's copy. Returns what changed, by peer name. */
+export function linkSharedPeers(tree: string, peers: ReadonlyMap<string, string>, platform: NodeJS.Platform = process.platform): { linked: string[]; replaced: string[] } {
   const linked: string[] = [];
   const replaced: string[] = [];
   for (const [peer, target] of peers) {
-    const path = join(recordRoot, 'node_modules', peer);
+    const path = join(tree, 'node_modules', peer);
     const current = linkTarget(path);
     if (current !== null && resolve(current) === resolve(target)) continue;
     let entry: ReturnType<typeof lstatSync> | null = null;
@@ -99,10 +95,10 @@ export function linkSharedPeers(recordRoot: string, peers: ReadonlyMap<string, s
   return { linked, replaced };
 }
 
-/** Remove the peer links before npm reshapes the tree (npm would prune them as extraneous, and must never follow one). */
-export function unlinkSharedPeers(recordRoot: string, peers: Iterable<string>): void {
+/** Remove the peer links of `tree` before npm reshapes it (npm would prune them as extraneous, and must never follow one). */
+export function unlinkSharedPeers(tree: string, peers: Iterable<string>): void {
   for (const peer of peers) {
-    const path = join(recordRoot, 'node_modules', peer);
+    const path = join(tree, 'node_modules', peer);
     if (linkTarget(path) !== null) removeLink(path);
   }
 }

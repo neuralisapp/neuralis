@@ -21,6 +21,7 @@ data/
 # setup-generated machine-specific topology (pnpm neuralis:setup — C6).
 # Root-anchored: only the neuralis/ base compose, same artifact family as .env.
 /docker-compose.yml
+/seccomp-private-tmp.json
 
 # misc
 .DS_Store

@@ -427,6 +427,28 @@ export class CredentialStore {
     return removed.length;
   }
 
+  /**
+   * Remove the credentials `select` picks from ONE user's scope, or from every
+   * user's scope when `userId` is absent — a membership end drops that user's
+   * own accounts of the project, a project purge everyone's. Emits a `delete`
+   * per credential. Returns how many were removed.
+   */
+  deleteUserCredentials(select: (credentialId: string) => boolean, userId?: string): number {
+    const usersDir = join(this.appRoot, 'credentials', 'users');
+    const userIds = userId !== undefined ? [userId]
+      : existsSync(usersDir) ? readdirSync(usersDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name) : [];
+    let removed = 0;
+    for (const id of userIds) {
+      const scope = userScope(id);
+      for (const credentialId of this.list(scope).filter(select)) {
+        unlinkSync(this.filePath(scope, credentialId));
+        this.emit({ kind: 'delete', scope, credentialId });
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   // -- CRUD: agent shortcuts -------------------------------------------------
 
   async writeAgent(projectId: string, agentId: string, credentialId: string, plaintext: string): Promise<void> {

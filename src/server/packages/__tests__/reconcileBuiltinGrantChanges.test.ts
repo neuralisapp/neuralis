@@ -9,8 +9,8 @@ import { BUILTIN_GRANT_CHANGES_FILE, reconcileBuiltinGrantChanges } from '../rec
 /**
  * A builtin the operator removed takes the grants of the features only it
  * provided; a builtin the operator ADDED after a project exists grants its
- * manifest defaults there once — both read from the record `pnpm neuralis:pkg`
- * wrote. The app root is a mkdtemp sandbox; the project store is an in-memory
+ * manifest defaults there once — both read from the record the install
+ * transaction wrote. The app root is a mkdtemp sandbox; the project store is an in-memory
  * map driven through the same producer shape.
  */
 
@@ -131,6 +131,19 @@ describe('reconcileBuiltinGrantChanges — additions', () => {
     expect(existsSync(join(appRoot, BUILTIN_GRANT_CHANGES_FILE))).toBe(false);
   });
 
+  it('a code package installed for one project grants its roles there alone — the other project is not written', async () => {
+    const h = harness(base());
+    h.store.set('p2', { ...base(), id: 'p2' } as ProjectRecord);
+    const appRoot = appRootWith(record);
+    await reconcileBuiltinGrantChanges({
+      ...h, appRoot, builtinIds: new Set(['@company/shop']), providers: [added],
+      reaches: (_packageId, projectId) => projectId === 'p1',
+    });
+    expect(h.store.get('p1')!.roles.member.grantedFeatures).toEqual(['shop.use']);
+    expect(h.store.get('p2')!.roles.member.grantedFeatures).toEqual([]);
+    expect(h.store.get('p2')!.appliedPackageGrants).toEqual({ '@acme/gone': '1.0.0' });
+  });
+
   it('a second boot is a no-op, and a manual revoke after the apply survives it', async () => {
     const h = harness(base());
     await reconcileBuiltinGrantChanges({ ...h, appRoot: appRootWith(record), builtinIds: new Set(['@company/shop']), providers: [added] });
@@ -179,5 +192,17 @@ describe('reconcileBuiltinGrantChanges — additions', () => {
     });
     expect(h.writes).toEqual([]);
     expect(existsSync(join(appRoot, BUILTIN_GRANT_CHANGES_FILE))).toBe(false);
+  });
+
+  it('CONTROL: a builtin is refused no id — its own `platform.*` id and a native id still reach admin (the drop-only floor never runs here)', async () => {
+    const h = harness(base());
+    const appRoot = appRootWith(record);
+    await reconcileBuiltinGrantChanges({
+      ...h,
+      appRoot,
+      builtinIds: new Set(['@company/shop']),
+      providers: [{ id: '@company/shop', version: '1.0.0', requires: { providesFeatures: ['platform.shop', 'server.shell'], defaultRoleGrants: { admin: ['platform.shop', 'server.shell'] } } }],
+    });
+    expect(h.store.get('p1')!.roles.admin.grantedFeatures).toEqual(['a', 'platform.shop', 'server.shell']);
   });
 });

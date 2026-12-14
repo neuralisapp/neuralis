@@ -24,6 +24,7 @@ import {
   type OfflineUpgradeKind,
 } from '@neuralis/package-system/data';
 import { checkpointKeep, loadUpgradeModules, pendingUpgrades, runUpgrade, UPGRADES_DIR, type UpgradeOptions } from '../upgrade.mts';
+import { readUpgradeLine, UPGRADE_NOT_STARTED, upgradeBlockedCount, type UpgradeProgress } from '../cli/upgradeLines.mts';
 
 const dirs: string[] = [];
 
@@ -204,6 +205,28 @@ describe('neuralis:upgrade — the offline apply order', () => {
     expect(homeFiles(f.opts.roots.home)).toEqual(before);
   });
 
+  it('the apply\'s own lines read back as progress (`cli/upgradeLines.mts`), as the CLI prints them: checking → applying with the checkpoint; a resumed run names its module; a blocked run is blocked', async () => {
+    // What `upgrade --apply` writes to stdout: every log line behind two spaces (`run`).
+    const read = (logs: readonly string[]): UpgradeProgress => logs.map((line) => `  ${line}`).reduce(readUpgradeLine, UPGRADE_NOT_STARTED);
+    const f = fixture();
+    calls().failOnce = true;
+    await expect(runUpgrade({ ...f.opts, apply: true })).rejects.toThrow('interrupted mid-apply');
+    const failed = read(f.logs);
+    expect(failed).toMatchObject({ phase: 'applying', modules: ['alpha-v2'], step: 1, total: 1, applied: 0, resumed: [], blocked: false });
+    expect(failed.checkpoint).toBe((await listCheckpoints(f.opts.roots.home))[0]!.id);
+    // Each line before the checkpoint is its own state; a line that changes nothing keeps the object.
+    expect(readUpgradeLine(failed, '    1 record')).toBe(failed);
+    f.logs.length = 0;
+    await runUpgrade({ ...f.opts, apply: true });
+    expect(read(f.logs)).toMatchObject({ phase: 'applying', modules: ['alpha-v2'], resumed: ['alpha-v2'], checkpoint: null, applied: 1, step: 1, total: 1 });
+    const g = fixture();
+    calls().blocked = true;
+    const error = await runUpgrade({ ...g.opts, apply: true }).then(() => '', (e: unknown) => (e as Error).message);
+    expect(read(g.logs)).toMatchObject({ phase: 'checking', modules: ['alpha-v2'], blocked: true, checkpoint: null });
+    expect(upgradeBlockedCount(error)).toBe(1);
+    expect(upgradeBlockedCount('interrupted mid-apply')).toBeNull();
+  });
+
   it('a ledger entry NEWER than the code is refused by name, never reported as nothing to upgrade', async () => {
     const f = fixture();
     resetDataFormatsForTesting();
@@ -330,20 +353,26 @@ describe('the shipped upgrade modules', { timeout: 60_000 }, () => {
       'agent-core/pending-interactions', 'agent-core/delegate-run', 'brain-core/source-config', 'brain-core/embedding-lock',
       'agent-core/package-data-zone', 'agent-core/conversation-summary', 'brain-core/vector-proof', 'neuralis/credential',
       'agent-core/oauth-tokens', 'agent-core/device-registry', 'agent-core/conversation-messages', 'agent-core/shell-run',
-      'neuralis/platform-config', 'neuralis/session-secret',
+      'neuralis/platform-config', 'neuralis/session-secret', 'neuralis/runtime-packages', 'agent-core/mcp-server-list',
+      'neuralis/private-scopes',
     ]));
     // The zone module sorts AFTER the identity module: it moves the zones that one writes.
     const files = modules.map(({ file }) => file);
     expect(files.indexOf('package-zone-v1.mts')).toBeGreaterThan(files.indexOf('package-identity-v2.mts'));
     // `neuralis/project` is a chain, in file order: the identity step (v2), the device step (v3), the
-    // two-word feature ids (v4), the agent level (v5), one feature id per right (v6).
+    // two-word feature ids (v4), the agent level (v5), one feature id per right (v6), the MCP-manage grant (v7),
+    // the package rights by scope (v8), a source root's settings fanned out to its catalogue entries (v9).
     expect(declared.filter((row) => row.kind === 'neuralis/project')).toEqual([
       { id: 'package-identity-v2', kind: 'neuralis/project', to: 2 },
       { id: 'source-device-v1', kind: 'neuralis/project', to: 3 },
       { id: 'two-word-features-v1', kind: 'neuralis/project', to: 4 },
       { id: 'written-role-agents-v1', kind: 'neuralis/project', to: 5 },
       { id: 'written-role-features-v1', kind: 'neuralis/project', to: 6 },
+      { id: 'written-role-mcp-manage-v1', kind: 'neuralis/project', to: 7 },
+      { id: 'written-role-project-packages-v1', kind: 'neuralis/project', to: 8 },
+      { id: 'source-catalogue-entries-v1', kind: 'neuralis/project', to: 9 },
     ]);
+    expect(files.indexOf('written-source-catalogue-entries-v1.mts')).toBeGreaterThan(files.indexOf('written-role-project-packages-v1.mts'));
     expect(files.indexOf('written-role-agents-v1.mts')).toBeGreaterThan(files.indexOf('two-word-features-v1.mts'));
     expect(files.indexOf('written-role-features-v1.mts')).toBeGreaterThan(files.indexOf('written-role-agents-v1.mts'));
     // `agent-core/conversation-messages`: the plane rename (v2), then the stored refusal codes (v3).
@@ -356,7 +385,8 @@ describe('the shipped upgrade modules', { timeout: 60_000 }, () => {
     expect(files.indexOf('two-word-features-v1.mts')).toBeGreaterThan(files.indexOf('source-device-v1.mts'));
     // `brain-core/source-config` is a chain too: package identity (v2, a PINNED 2 — never the live
     // version, which the next step raises), then the root pair (v3), then the folder-kind merge (v4),
-    // in file order — the merge after `source-device-v1`, which stamps every host record's device first.
+    // in file order — the merge after `source-device-v1`, which stamps every host record's device first —
+    // and the `packages` source's stored folder (v9) last.
     expect(declared.filter((row) => row.kind === 'brain-core/source-config')).toEqual([
       { id: 'package-identity-v2', kind: 'brain-core/source-config', to: 2 },
       { id: 'source-root-pair-v1', kind: 'brain-core/source-config', to: 3 },
@@ -365,15 +395,46 @@ describe('the shipped upgrade modules', { timeout: 60_000 }, () => {
       { id: 'source-uri-subject-v1', kind: 'brain-core/source-config', to: 6 },
       { id: 'source-use-grants-v1', kind: 'brain-core/source-config', to: 7 },
       { id: 'source-zone-merge-v1', kind: 'brain-core/source-config', to: 8 },
+      { id: 'source-zone-packages-v1', kind: 'brain-core/source-config', to: 9 },
     ]);
     expect(files.indexOf('source-uri-subject-v1.mts')).toBeGreaterThan(files.indexOf('source-to-host-v1.mts'));
     expect(files.indexOf('source-use-grants-v1.mts')).toBeGreaterThan(files.indexOf('source-uri-subject-v1.mts'));
     expect(files.indexOf('source-zone-merge-v1.mts')).toBeGreaterThan(files.indexOf('source-use-grants-v1.mts'));
-    // `agent-core/agent`: package identity (a PINNED v2), then the private-agent record (v3).
+    expect(files.indexOf('source-zone-packages-v1.mts')).toBeGreaterThan(files.indexOf('source-zone-merge-v1.mts'));
+    // `agent-core/agent`: package identity (a PINNED v2), the private-agent record (v3), the MCP levels (v4),
+    // the compact tool's name (v5), the packages + loading maps (v6).
     expect(declared.filter((row) => row.kind === 'agent-core/agent')).toEqual([
       { id: 'package-identity-v2', kind: 'agent-core/agent', to: 2 },
       { id: 'source-use-grants-v1', kind: 'agent-core/agent', to: 3 },
+      { id: 'stored-mcp-levels-v1', kind: 'agent-core/agent', to: 4 },
+      { id: 'title-and-compact-names-v1', kind: 'agent-core/agent', to: 5 },
+      { id: 'unified-packages-map-v1', kind: 'agent-core/agent', to: 6 },
     ]);
+    expect(files.indexOf('stored-mcp-levels-v1.mts')).toBeGreaterThan(files.indexOf('source-use-grants-v1.mts'));
+    expect(files.indexOf('title-and-compact-names-v1.mts')).toBeGreaterThan(files.indexOf('stored-mcp-levels-v1.mts'));
+    // The same step raises a conversation meta (`summaryModelId` → `titleModelId`, v3) and a delegate
+    // run (the tool name in its descriptor, v3), each after package identity (a PINNED v2); the run's
+    // scope becomes the two maps (v4, descriptor v2).
+    expect(declared.filter((row) => row.kind === 'agent-core/delegate-run').slice(-2)).toEqual([
+      { id: 'title-and-compact-names-v1', kind: 'agent-core/delegate-run', to: 3 },
+      { id: 'unified-packages-map-v1', kind: 'agent-core/delegate-run', to: 4 },
+    ]);
+    // A workflow entry's and a parked call's narrowing become the `packages` map (v3), after package
+    // identity (a PINNED v2); an MCP server list's row load becomes `loading` (v2).
+    for (const kind of ['agent-core/workflow-entry', 'agent-core/pending-interactions']) {
+      expect(declared.filter((row) => row.kind === kind)).toEqual([
+        { id: 'package-identity-v2', kind, to: 2 },
+        { id: 'unified-packages-map-v1', kind, to: 3 },
+      ]);
+    }
+    expect(declared.filter((row) => row.kind === 'agent-core/mcp-server-list')).toEqual([{ id: 'unified-packages-map-v1', kind: 'agent-core/mcp-server-list', to: 2 }]);
+    // A conversation meta's scope lists become the two maps (v4), after the compact names.
+    expect(declared.filter((row) => row.kind === 'agent-core/conversation-meta').slice(-2)).toEqual([
+      { id: 'title-and-compact-names-v1', kind: 'agent-core/conversation-meta', to: 3 },
+      { id: 'unified-packages-map-v1', kind: 'agent-core/conversation-meta', to: 4 },
+    ]);
+    expect(files.indexOf('unified-packages-map-v1.mts')).toBeGreaterThan(files.indexOf('title-and-compact-names-v1.mts'));
+    expect(files.indexOf('unified-packages-map-v1.mts')).toBeGreaterThan(files.indexOf('runtime-packages-single-path-v1.mts'));
     expect(files.indexOf('source-use-grants-v1.mts')).toBeGreaterThan(files.indexOf('package-identity-v2.mts'));
     expect(files.indexOf('source-root-pair-v1.mts')).toBeGreaterThan(files.indexOf('package-identity-v2.mts'));
     expect(files.indexOf('source-to-folder-v1.mts')).toBeGreaterThan(files.indexOf('source-root-pair-v1.mts'));
@@ -409,7 +470,7 @@ describe('the shipped upgrade modules', { timeout: 60_000 }, () => {
     writeFileSync(join(roots.appRoot, 'projects', 'main.json'), JSON.stringify({ id: 'main', packageTrust: { sample: 'trusted', [legacy]: 'trusted' } }));
     const agentFile = join(roots.projectsRoot, 'main', 'data', 'agent-core', 'a1', 'a1.json');
     mkdirSync(dirname(agentFile), { recursive: true });
-    writeFileSync(agentFile, JSON.stringify({ id: 'a1', config: { packages: { overrides: { sample: { enabled: false }, [legacy]: { enabled: false } } } } }));
+    writeFileSync(agentFile, JSON.stringify({ id: 'a1', config: { tools: { selected: ['compact_history'] }, packages: { overrides: { sample: { enabled: false }, [legacy]: { enabled: false } } } } }));
     mkdirSync(join(roots.projectsRoot, 'main', '_packages', 'sample'), { recursive: true });
     writeFileSync(join(roots.projectsRoot, 'main', '_packages', 'sample', 'package.json'), JSON.stringify({ name: 'sample', version: '0.1.0', neuralis: { id: 'sample', name: 'sample', version: '0.1.0', description: 'fixture' } }));
     mkdirSync(join(roots.projectsRoot, 'main', 'data', '_installed', 'sample'), { recursive: true });
@@ -434,9 +495,11 @@ describe('the shipped upgrade modules', { timeout: 60_000 }, () => {
     expect(logs.join('\n')).toContain('(resuming)');
     const id = packageInstanceId({ originUri: 'packages://sample', projectId: 'main', scope: { kind: 'project' } });
     const agent = JSON.parse(readFileSync(agentFile, 'utf8'));
-    // The whole chain ran: package identity stamped its v2, the private-agent step raised it to v3.
-    expect(agent.formatVersion).toBe(3);
-    expect(agent.config.packages.overrides).toEqual({ [id]: { enabled: false } });
+    // The whole chain ran: package identity stamped its v2, the private-agent step v3, the MCP-levels step v4,
+    // the compact tool's name v5, the packages map v6.
+    expect(agent.formatVersion).toBe(6);
+    expect(agent.config.tools.selected).toEqual(['compact']);
+    expect(agent.config.packages).toEqual({ [id]: 'off' });
     expect(JSON.parse(readFileSync(join(roots.appRoot, 'projects', 'main.json'), 'utf8'))).toMatchObject({ formatVersion: 2, packageTrust: { [id]: 'trusted' } });
     const ledger = await readDataFormatLedger(roots.appRoot);
     expect([...finals.keys()].map((kind) => [kind, ledger[kind]?.state])).toEqual([...finals.keys()].map((kind) => [kind, undefined]));

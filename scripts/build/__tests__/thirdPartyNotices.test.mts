@@ -211,8 +211,6 @@ describe('third-party-notices — the tracked pins stay the pins the artifacts u
     expect(policy.binaries.node.version).toBe(one(read('apps/desktop/scripts/fetch-node.mjs'), /NODE_VERSION\s*=\s*'([^']+)'/));
     expect(policy.binaries.node.version).toBe(one(dockerfile, /the base is Node\n# (\d+\.\d+\.\d+)\)/));
     expect(policy.binaries.uv.version).toBe(one(dockerfile, /ARG UV_VERSION=(\S+)/));
-    expect(policy.binaries['extism-js'].version).toBe(one(dockerfile, /ARG EXTISM_JS_VERSION=(\S+)/));
-    expect(policy.binaries.binaryen.version).toBe(one(dockerfile, /ARG BINARYEN_VERSION=(\S+)/));
     expect(policy.binaries.uv.version).toBe(one(read('packages/agent-core/docker/mcp-sidecar/Dockerfile'), /COPY --from=ghcr\.io\/astral-sh\/uv:([^@\s]+)@/));
   });
 

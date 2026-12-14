@@ -8,8 +8,9 @@
  *   --manifest <url|file>  resolve versions from a release manifest (https or a
  *                          local file); without --version or --manifest the
  *                          latest published line (RELEASE_MANIFEST_URL) is used
- *   <package>              move one operator-registered registry package instead
- *                          (needs --version: a release line names only its own)
+ *   <package>              refused by name: a package moves with `neuralis package
+ *                          update <name>` while the host runs, and `neuralis rebuild`
+ *                          burns its new pin into the image
  *   --json                 machine-readable plan
  *
  * WHAT MOVES, PER LAYOUT (the install folder `ctx.installDir`):
@@ -68,9 +69,8 @@ import { appPort } from './checkpoint.mts';
 import { CliExit, HOST_IMAGE, imageRunCommand, upgradeDeviceBinds, type CliContext } from './cli/registry.mts';
 import { installLayout, spellOn, type InstallLayout } from './cli/spelling.mts';
 import { composeProjectOf } from './host-broker/helper.mts';
-import { operatorDependencies } from './setup/compose.mts';
+import { burnsAnything, operatorDependencies, planBurn } from './setup/compose.mts';
 import { loadHostEnv, resolveConfigDir } from './setup/detect.mts';
-import { discoverBuiltinDeps } from './setup/discoverPackages.mts';
 import { dropEnvKey, imageTagAfterUpdate, readEnvFile, upsertEnvValue } from './setup/envFile.mts';
 import { readSessionSecretFile } from '../src/server/config/sessionSecretFile.ts';
 import { recordInstall } from './setup/installRecord.mts';
@@ -91,7 +91,7 @@ const warn = `${c.yellow}⚠${c.reset}`;
 const dot = `${c.dim}·${c.reset}`;
 
 const HOST_PACKAGE = 'neuralis';
-const USAGE = 'usage: neuralis update [<package>] [--version <x> | --manifest <https url|file>] [--apply] [--json]';
+const USAGE = 'usage: neuralis update [--version <x> | --manifest <https url|file>] [--apply] [--json]';
 
 type PlanRow = {
   name: string;
@@ -154,8 +154,8 @@ function installPolicyOf(release: Record<string, unknown> | null): InstallPolicy
 
 /**
  * The folder manifest with its policy fields replaced by `policy` (absent ones
- * removed), placed right after `dependencies` — `pkg add|remove` edits the FIRST
- * `"<name>": "<spec>"` line, and `overrides` names packages too; a manifest
+ * removed), placed right after `dependencies` — a text edit of the FIRST
+ * `"<name>": "<spec>"` line must find it there, and `overrides` names packages too; a manifest
  * without `dependencies` gets them at the end. Serialised the
  * way `create-neuralis` writes it (2 spaces, trailing newline); `null` when the
  * fields already match, so an unchanged folder is not rewritten.
@@ -410,18 +410,21 @@ export function parseUpdateArgs(argv: string[]): UpdateArgs {
 }
 
 /**
- * The last step after a release move: an install folder that registers
- * operator packages rebuilds its derived image over the new release image
- * (`neuralis rebuild` regenerates, builds and recreates with `-V`); every other
- * install recreates on the release image.
+ * The last step after a release move: an install folder whose install record
+ * pins a package to burn — or whose package.json still carries operator lines,
+ * which the rebuild's regeneration takes into the record first — rebuilds its
+ * derived image over the new release image (`neuralis rebuild` regenerates,
+ * builds and recreates with `-V`); every other install recreates on the
+ * release image.
  */
-export function recreateKind(installDir: string): 'up' | 'rebuild' {
-  return Object.keys(operatorDependencies(readJson(join(installDir, 'package.json'))) ?? {}).length > 0 ? 'rebuild' : 'up';
+export function recreateKind(installDir: string, home: string): 'up' | 'rebuild' {
+  if (Object.keys(operatorDependencies(readJson(join(installDir, 'package.json'))) ?? {}).length > 0) return 'rebuild';
+  return burnsAnything(planBurn(home).plan) ? 'rebuild' : 'up';
 }
 
-export function recreateStep(installDir: string, layout: InstallLayout): string {
-  if (recreateKind(installDir) === 'rebuild') {
-    return `${spellOn(layout, 'rebuild')} ${c.dim}(builds this install's derived image — its operator packages over the new release image — and recreates with -V)${c.reset}`;
+export function recreateStep(installDir: string, layout: InstallLayout, home: string): string {
+  if (recreateKind(installDir, home) === 'rebuild') {
+    return `${spellOn(layout, 'rebuild')} ${c.dim}(builds this install's derived image — the install record's pinned packages over the new release image — and recreates with -V)${c.reset}`;
   }
   return `docker compose up -d -V ${c.dim}(-V is load-bearing: it renews the anonymous volumes that would otherwise mask the new image-built runtime)${c.reset}`;
 }
@@ -453,31 +456,6 @@ export function refuseLayout(layout: InstallLayout, args: UpdateArgs, ownVersion
   ]);
 }
 
-/** One operator-registered registry package, at an exact version. */
-async function updateOnePackage(args: UpdateArgs, ctx: CliContext): Promise<number> {
-  const wanted = args.positional[0]!;
-  const installDir = ctx.installDir;
-  const { registryOnly, localSource } = discoverBuiltinDeps(installDir);
-  const match = registryOnly.find((p) => p.name === wanted || p.name.split('/').pop() === wanted);
-  if (!match) {
-    const local = localSource.find((p) => p.name === wanted || p.name.split('/').pop() === wanted);
-    throw new CliExit(1, `"${wanted}" is not a registry-installed package of this folder`, [
-      local ? `${local.name} is a local package (${local.spec}); a local package is never updated from a registry.` : `Registry packages here: ${registryOnly.map((p) => p.name).join(', ') || '(none)'}`,
-      'The neuralis line itself (and the @neuralis/* packages it pins) moves without a package name.',
-    ]);
-  }
-  if (!args.targetVersion) throw new CliExit(1, `a release line names only its own packages — give ${match.name} its version: --version <x>`);
-  const current = installedVersion(installDir, match.name);
-  const row: PlanRow = { name: match.name, current, target: args.targetVersion, unchanged: current === args.targetVersion };
-  if (args.asJson) console.log(JSON.stringify({ layout: 'folder', plan: [row], apply: args.apply }, null, 2));
-  else console.log(`\n  ${row.unchanged ? dot : ok} ${row.name} ${row.current} → ${c.bold}${row.target}${c.reset}\n`);
-  if (row.unchanged || !args.apply) return 0;
-  const result = spawnSync(...npmInvocation(['install', `${match.name}@${args.targetVersion}`, '--save-exact']), { cwd: installDir, stdio: 'inherit' });
-  if (result.status !== 0) throw new CliExit(1, `npm install failed (${result.error?.message ?? `exit ${result.status}`})`, ['The installation is unchanged.']);
-  console.log(`  ${ok} installed. ${c.dim}The container runs its image: \`npx neuralis rebuild\` carries the package into it.${c.reset}\n`);
-  return 0;
-}
-
 export async function run(argv: string[], ctx: CliContext): Promise<number> {
   let args: UpdateArgs;
   try {
@@ -491,8 +469,10 @@ export async function run(argv: string[], ctx: CliContext): Promise<number> {
   // The folder's `.env` (NEURALIS_HOME among it) is this command's environment, as for every other verb.
   await loadHostEnv(ctx.installDir);
   if (args.positional.length > 0) {
-    if (layout !== 'folder') throw new CliExit(1, 'a single-package update needs an npm install folder (its package list is the folder\'s own package.json)');
-    return updateOnePackage(args, ctx);
+    throw new CliExit(1, `"update ${args.positional[0]}" is gone: a package moves while the host runs`, [
+      `  neuralis package update ${args.positional[0]}   (@neuralis/cli) — approved like an install, applied at the restart`,
+      `Then \`${spellOn(layout, 'rebuild')}\` burns its new pin into this install's image. \`${spellOn(layout, 'update')}\` moves the neuralis line itself.`,
+    ]);
   }
 
   const installDir = ctx.installDir;
@@ -737,7 +717,7 @@ async function afterHostSwap(input: {
     `${spellOn(layout, 'setup --compose-only')} ${c.dim}(regenerate compose)${c.reset}`,
     'docker compose stop neuralis',
     `${spellOn(layout, 'upgrade --apply')} ${c.dim}(raises the stored data formats this release needs; nothing to do is fine)${c.reset}`,
-    recreateStep(ctx.installDir, layout),
+    recreateStep(ctx.installDir, layout, resolveNeuralisHome().home),
   ];
   console.log(`  ${dot} next: ${steps[0]}`);
   for (const step of steps.slice(1)) console.log(`  ${dot}       ${step}`);
@@ -799,7 +779,7 @@ async function stackSettings(installDir: string): Promise<StackSettings> {
     folder: installDir,
     project: composeProjectOf(installDir),
     appPort: appPort(await readEnvFile(installDir)),
-    recreate: recreateKind(installDir),
+    recreate: recreateKind(installDir, resolveNeuralisHome().home),
   };
 }
 

@@ -6,11 +6,13 @@
  * remember the exact incantation NOR let the Docker vhdx balloon:
  *
  *   0. Before the build, the compose file is regenerated (`pnpm neuralis:setup
- *      --compose-only`, idempotent, `.env`-preserving): the build's named
- *      contexts — one per local package (`file:` dependency of package.json),
- *      the exported build lock — and the private-registry `.npmrc` secret are
- *      DERIVED from this machine's state at that moment, so a `pkg add/remove`
- *      takes effect at the next rebuild with nothing else to run.
+ *      --compose-only`, idempotent, `.env`-preserving): the burn — the install
+ *      record's pinned packages (`setup/compose.mts` `planBurn`), with the
+ *      running host's npm lock and packed copies — the private-scope record and
+ *      the private-registry `.npmrc` secret are DERIVED from this machine's
+ *      state at that moment, so a `neuralis package install/update/remove`
+ *      reaches the image at the next rebuild with nothing else to run. What
+ *      goes in and what stays out (a folder source) is printed before Docker.
  *   1. `docker compose up -d --build -V` — run from `neuralis/` with NO `-f`.
  *      This is load-bearing (see .claude/skills/neuralis-docker): ANY `-f` (or a
  *      wrong cwd) makes Compose skip docker-compose.override.yml, so the stack
@@ -29,10 +31,11 @@
  *      build is never fatal: the app is up, and a managed-sidecar spawn answers
  *      `SIDECAR_IMAGE_MISSING` exactly as it did before this step existed.
  *   1c. After a green build, the build's report is copied out of the new
- *      container: the UI modules the build judged incompatible with this host
- *      are named, and — when local packages were built — the lock their own
- *      dependencies resolved to is kept in `<NEURALIS_HOME>/build/` for the next
- *      build, beside the sha256 of the tracked lock it was resolved over.
+ *      container: the UI modules and packages the build refused are named, and
+ *      the burned rows of the install record move to `image`
+ *      (`applyBurnTransition`): a removed row the image no longer carries is
+ *      deleted, and a row whose burned bytes differ from its pin is named and
+ *      left as it is.
  *   2. After a GREEN build, reclaim what the rebuild orphaned — both prunes are
  *      inherently bounded and safe (they never touch a NAMED or an in-use volume):
  *        · `docker volume prune -f` (DEFAULT — no `--all`) removes only ANONYMOUS
@@ -58,10 +61,9 @@
  *
  * What `--build` builds is what the regenerated compose says: on the
  * development checkout the whole image; on an npm install folder its derived
- * image — the release image plus the operator packages its package.json
- * registers (setup/compose.mts `planOperatorImage`), rebuilt only when that set,
- * a `file:` source or the release tag changes — or, with no operator package,
- * nothing: the stack is recreated on the release image. The durable prod cap is
+ * image — the release image plus the burn (setup/compose.mts
+ * `planOperatorImage`), rebuilt only when that set or the release tag changes —
+ * or, with nothing to burn, nothing: the stack is recreated on the release image. The durable prod cap is
  * the daemon-level `builder.gc` config (B1) + the future label-scoped watchdog
  * (B6); this wrapper is the interim per-rebuild reclaim.
  *
@@ -70,12 +72,15 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { sha256Dir } from './build/treeDigest.mjs';
 import { homedir } from 'node:os';
-import { resolveNeuralisHome } from '@neuralis/package-system/paths';
+import { parseInstallRecordFile, serializeInstallRecordFile, type InstallRecord } from '@neuralis/package-system/contracts';
+import { installRecordPath, pluginCacheDir, resolveNeuralisHome } from '@neuralis/package-system/paths';
+import { BURNED_FILE } from './build/build-workspace.mjs';
+import { burnSummary, IMAGE_ROW_STATES, planBurn, RECORD_CHANGED, replaceRecordIfUnchanged } from './setup/compose.mts';
 import { dockerExec, parseSha256sum, readComposeStack, sha256File, SANDBOXER_CONTAINER_PATH } from './host-broker/helper.mts';
 import { CliExit, type CliContext } from './cli/registry.mts';
 import { spell } from './cli/spelling.mts';
@@ -289,20 +294,96 @@ async function appContainerId(installDir: string): Promise<string> {
 /** Where the image carries the build report (`neuralis/Dockerfile` step 4b). */
 const BUILD_REPORT_CONTAINER_DIR = '/neuralis/_runtime/build';
 
+/** One package the burn installed (`_runtime/build/burned.json`, the build helper's `operatorInstall`). */
+export type BurnedRow = { name: string; version: string; integrity?: string; contentHash: string; fromTree?: boolean };
+
 /**
- * 1c. Copy the build report out of the new container: name every UI module the
- * build refused for this host, and keep the local packages' build lock for the
- * next build. Never fatal — the app is up either way.
+ * The record after a green build, by what the image carries (`burned`): a row
+ * the burn installed with the bytes its pin names → `image` (an `image-pending`
+ * row gets the version, integrity and hash it was built with; a row burned
+ * from its stored tree keeps that tree's hash; a registry row with no stored
+ * tree takes the image copy's hash); an `image-removed` row the image no
+ * longer carries → deleted; a row in an image state the image lacks or carries
+ * with other bytes → named, unchanged; every other row runs from its store
+ * folder and is left as it is. Written
+ * through `replaceRecordIfUnchanged`: a record the running host wrote since
+ * the read is left as it is and `stale` says so (the rebuild then exits
+ * non-zero, the container up, and names `rebuild` again). The new container
+ * may start before this runs: until then a row reads as it did, and the
+ * image's copy serves it either way.
  */
-async function collectBuildReport(installDir: string): Promise<void> {
+export function applyBurnTransition(home: string, burned: readonly BurnedRow[]): { ok: boolean; stale: boolean; lines: string[] } {
+  const path = installRecordPath(join(home, 'app'));
+  if (!existsSync(path)) return { ok: true, stale: false, lines: burned.length > 0 ? [`no record at ${path} — nothing to move`] : [] };
+  const recordText = readFileSync(path, 'utf-8');
+  const parsed = parseInstallRecordFile(recordText, new Set());
+  if (!parsed.ok) return { ok: false, stale: false, lines: [`${path} is unreadable (${parsed.problems.map((p) => p.message).join('; ')}) — nothing moved`] };
+  const byName = new Map(burned.map((b) => [b.name, b]));
+  const lines: string[] = [];
+  let ok = true;
+  const packages: InstallRecord[] = [];
+  for (const row of parsed.file.packages) {
+    const image = row.kind === 'code' ? byName.get(row.name) : undefined;
+    if (row.kind === 'code' && row.state === 'image-removed' && !image) {
+      lines.push(`${row.name}: removed — out of the image, its row deleted`);
+      continue;
+    }
+    if (row.kind !== 'code' || (!image && !IMAGE_ROW_STATES.has(row.state))) {
+      packages.push(row);
+      continue;
+    }
+    if (!image) {
+      ok = false;
+      lines.push(`${row.name}: ${row.state}, but the image does not carry it — unchanged`);
+      packages.push(row);
+      continue;
+    }
+    if (row.state === 'image-pending') {
+      if (!image.integrity) {
+        ok = false;
+        lines.push(`${row.name}: the image carries it with no integrity to pin — unchanged (image-pending)`);
+        packages.push(row);
+        continue;
+      }
+      packages.push({ ...row, pin: { version: image.version, integrity: image.integrity }, contentHash: image.contentHash, state: 'image' });
+      lines.push(`${row.name}: image-pending → image (${image.version}, built with the build's credentials)`);
+      continue;
+    }
+    if (!image.fromTree && row.pin?.integrity !== undefined && image.integrity !== row.pin.integrity) {
+      ok = false;
+      lines.push(`${row.name}: the image carries other bytes than the record pins — unchanged (${row.state})`);
+      packages.push(row);
+      continue;
+    }
+    const contentHash = row.dir && existsSync(pluginCacheDir(home, row.dir)) ? row.contentHash : image.contentHash;
+    if (row.state !== 'image') lines.push(`${row.name}: ${row.state} → image (${image.version})`);
+    packages.push({ ...row, ...(contentHash ? { contentHash } : {}), state: 'image' });
+  }
+  const written = serializeInstallRecordFile({ ...parsed.file, packages }, new Set());
+  if (!written.ok || written.text === undefined) {
+    return { ok: false, stale: false, lines: [...lines, `the moved record would break its rules (${written.ok ? 'no text' : written.problems.map((p) => p.message).join('; ')}) — nothing written`] };
+  }
+  if (!replaceRecordIfUnchanged(path, recordText, written.text)) {
+    return { ok: false, stale: true, lines: [`${RECORD_CHANGED.replace('this command', 'the rebuild')} (\`${spell('rebuild')}\`) — the new image already serves every burned package; nothing above was booked`] };
+  }
+  return { ok, stale: false, lines: lines.length > 0 ? lines : [`${packages.filter((r) => r.state === 'image').length} burned row(s) already image`] };
+}
+
+/**
+ * 1c. Copy the build report out of the new container: name every UI module and
+ * package the build refused for this host, and move the install record's
+ * burned rows (`applyBurnTransition`). The app is up either way; false only when
+ * the running host wrote the record while the rebuild moved it (nothing booked).
+ */
+async function collectBuildReport(installDir: string): Promise<boolean> {
   const id = await appContainerId(installDir);
-  if (!id) return;
+  if (!id) return true;
   const scratch = mkdtempSync(join(tmpdir(), 'neuralis-build-report-'));
   try {
     const copied = await capture('docker', ['cp', `${id}:${BUILD_REPORT_CONTAINER_DIR}/.`, scratch]);
     if (copied.code !== 0) {
       console.log(`  ${warn} build report     : not readable from the new container (${copied.err.trim() || `exit ${copied.code}`})`);
-      return;
+      return true;
     }
     try {
       const report = JSON.parse(readFileSync(join(scratch, 'ui-compat.json'), 'utf-8')) as {
@@ -335,21 +416,18 @@ async function collectBuildReport(installDir: string): Promise<void> {
     } catch {
       /* an image built before the report existed */
     }
-    const lock = join(scratch, 'pnpm-lock.yaml');
-    const tracked = join(scratch, 'tracked-lock.sha256');
-    if (existsSync(lock) && existsSync(tracked)) {
-      const home = resolveNeuralisHome().home;
-      const dir = join(home, 'build');
-      mkdirSync(dir, { recursive: true });
-      // Lock first, hash last, each through a rename: a reader never pairs a new
-      // hash with an old lock.
-      for (const name of ['pnpm-lock.yaml', 'tracked-lock.sha256']) {
-        const staged = join(dir, `.${name}.tmp`);
-        writeFileSync(staged, readFileSync(join(scratch, name)));
-        renameSync(staged, join(dir, name));
-      }
-      console.log(`  ${ok} build lock       : ${c.dim}local packages' resolution kept in ${dir} for the next build${c.reset}`);
+    let burned: BurnedRow[] | null = null;
+    try {
+      burned = (JSON.parse(readFileSync(join(scratch, BURNED_FILE), 'utf-8')) as { burned?: BurnedRow[] }).burned ?? [];
+    } catch {
+      /* a build with no burn layer (nothing to burn) */
     }
+    if (burned !== null) {
+      const moved = applyBurnTransition(resolveNeuralisHome().home, burned);
+      for (const line of moved.lines) console.log(`  ${moved.ok ? ok : moved.stale ? fail : warn} install record   : ${line}`);
+      if (moved.stale) return false;
+    }
+    return true;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -430,6 +508,17 @@ export function composeAppImage(composeText: string | null): { image: string | n
   return { image: block.match(/^ {4}image: (\S+)$/m)?.[1] ?? null, builds: /^ {4}build:$/m.test(block) };
 }
 
+/** The burn plan the regeneration just derived, as the operator reads it: what goes in, what stays out and why. */
+export function printBurnPlan(home: string): void {
+  const { plan, problems } = planBurn(home);
+  if (problems.length > 0) return;
+  const names = [...Object.keys(plan.dependencies).map((n) => `${n}@${plan.dependencies[n]}`), ...Object.keys(plan.trees).map((n) => `${n} (packages/cache/${plan.trees[n]})`)];
+  console.log(`  ${dot} ${burnSummary(plan)}`);
+  if (names.length > 0) console.log(`  ${dot} burned         : ${c.bold}${names.join(', ')}${c.reset}`);
+  for (const s of plan.skipped) console.log(`  ${dot} stays out      : ${c.bold}${s.name}${c.reset} ${c.dim}— ${s.reason}${c.reset}`);
+  if (plan.declarative > 0) console.log(`  ${dot} stays out      : ${c.dim}${plan.declarative} declarative package(s) — they load from the record while the host runs${c.reset}`);
+}
+
 /** Regenerate the compose file in-process through the one `setup` verb; returns its exit code. */
 export type RegenerateCompose = (ctx: CliContext) => Promise<number>;
 
@@ -487,13 +576,13 @@ export async function run(
   console.log(`  ${dot} cwd            : ${c.bold}${dirs.installDir}${c.reset} ${c.dim}(no -f → override auto-merges)${c.reset}`);
   console.log(`  ${dot} command        : ${c.bold}docker compose up -d --build -V${passThrough.length ? ' ' + passThrough.join(' ') : ''}${c.reset}`);
   console.log(`  ${dot} sidecar image  : ${noSidecar ? `${c.dim}skipped (--no-sidecar)${c.reset}` : `${c.bold}${SIDECAR_REPOSITORY}:${hostVersion ?? '(no host version)'}${c.reset} ${c.dim}only when missing or its source changed${c.reset}`}`);
-  console.log(`  ${dot} compose        : ${c.bold}regenerated first${c.reset} ${c.dim}(build contexts + secret derived from package.json and .env)${c.reset}`);
+  console.log(`  ${dot} compose        : ${c.bold}regenerated first${c.reset} ${c.dim}(the burn from the install record, the secret from .env)${c.reset}`);
   console.log(`  ${dot} post-cleanup   : ${noPrune ? `${c.dim}skipped (--no-prune)${c.reset}` : `${c.bold}anonymous-volume prune + measured builder guard (target ${BUILDER_WARM_TARGET}, hard ${BUILDER_HARD_LIMIT_DISPLAY})${c.reset}`}`);
   console.log();
 
-  // 0. Re-derive the build inputs into the compose file (named contexts for the
-  // local packages, the exported build lock, the `.npmrc` secret). A problem it
-  // names — a vanished folder, a bad `.npmrc` — stops here, before Docker.
+  // 0. Re-derive the build inputs into the compose file (the burn, the
+  // private-scope record, the `.npmrc` secret). A problem it names — a packed
+  // copy that is gone, a bad `.npmrc` — stops here, before Docker.
   const composeCode = await regenerate(ctx).catch((err: unknown) => {
     console.log(`  ${fail} ${err instanceof Error ? err.message : String(err)}`);
     // The refusal's own lines name what to change (which port, which `.env` key).
@@ -515,6 +604,9 @@ export async function run(
     console.log(`      then: \`docker compose stop neuralis\` → \`${spell('upgrade --apply')}\` → \`docker compose up -d -V\``);
   }
 
+  // What goes into the image and what stays out, before Docker starts.
+  printBurnPlan(resolveNeuralisHome().home);
+
   // The installed arm: say what this build produces before Docker starts.
   let composeText: string | null = null;
   try { composeText = readFileSync(join(dirs.installDir, 'docker-compose.yml'), 'utf-8'); } catch { /* the regeneration names its own failure */ }
@@ -523,8 +615,8 @@ export async function run(
     console.log(
       `  ${dot} app image      : ${c.bold}${app.image}${c.reset} ${c.dim}${
         app.builds
-          ? "— this install's derived image: the operator packages of package.json over the release image (an unchanged set builds from cache)"
-          : '— no operator package: nothing to build, the stack is recreated on the release image'
+          ? "— this install's derived image: the install record's pinned packages over the release image (an unchanged set builds from cache)"
+          : '— nothing to burn: the stack is recreated on the release image'
       }${c.reset}`,
     );
   }
@@ -544,13 +636,15 @@ export async function run(
 
   // 1b. The sidecar image, only when there is a reason.
   if (!noSidecar) await ensureSidecarImage(dirs.packageDir, hostVersion);
-  await collectBuildReport(dirs.installDir);
+  const recordBooked = await collectBuildReport(dirs.installDir);
   await reportHostHelperDrift(dirs.installDir);
+  // The app is up; a record the running host wrote meanwhile still fails the command, so it is run again.
+  const done = recordBooked ? 0 : 1;
 
   if (noPrune) {
     console.log(`  ${dot} cleanup skipped.`);
     console.log();
-    return 0;
+    return done;
   }
 
   // 2a. Orphaned ANONYMOUS volumes only (default prune, no `--all`): removes the
@@ -576,7 +670,7 @@ export async function run(
   }
 
   console.log();
-  console.log(`  ${ok} done.`);
+  console.log(`  ${recordBooked ? ok : fail} done${recordBooked ? '' : ` — the install record was not booked; run \`${spell('rebuild')}\` again`}.`);
   console.log();
-  return 0;
+  return done;
 }

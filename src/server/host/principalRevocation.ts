@@ -10,7 +10,7 @@
  *
  * 1. host-owned state — package asset scopes (the authority, directly), a
  *    DELETED user's notification directories in every project (archived ones
- *    included), and every host listener registered with
+ *    included), a REMOVED member's own MCP accounts of that project, and every host listener registered with
  *    {@link onHostPrincipalRevoked}: the `/api/events` hub connections (through
  *    {@link onConnectionPrincipalRevoked});
  * 2. package-owned state — the LOADER's `revokePrincipalForAll`, which calls
@@ -32,6 +32,8 @@
  */
 
 import type { PrincipalRevokedEvent } from '@neuralis/package-system/contracts';
+import { mcpOwnCredentialProjectOf } from '@neuralis/package-system/contracts';
+import { getCredentialStore } from '../store/credentialStoreInstance';
 import { onUserChange, type UserChangeEvent } from '../store/UserStore';
 import { onMembershipChange, type MembershipChangeEvent } from '../store/ProjectStore';
 import { getPackageAssetScopeAuthority } from '../packages/PackageAssetScopeAuthority';
@@ -132,7 +134,9 @@ export async function revokePrincipal(
   const log = getLogger().child('principal-revocation');
   const assetScopes = getPackageAssetScopeAuthority().revokeForUser(event.userId, event.projectId);
   const closes = [...slot().listeners].map(async (listener) => listener(event));
-  const sweeps = event.reason === 'deleted' ? [removeDeletedUserNotifications(event.userId)] : [];
+  const sweeps = event.reason === 'deleted' ? [removeDeletedUserNotifications(event.userId)]
+    : event.reason === 'membership_removed' && event.projectId ? [removeOwnMcpAccountsOf(event.userId, event.projectId)]
+    : [];
   const results = await Promise.allSettled([...closes, ...sweeps, fanOut(event)]);
   const failed = results.filter((r) => r.status === 'rejected').length;
   log.info('principal revoked — live state closed', {
@@ -152,6 +156,15 @@ export async function revokePrincipal(
       });
     }
   }
+}
+
+/**
+ * A removed member's OWN MCP accounts of that project (`mcp.<sid>.own.<pid>.…`
+ * in its user scope) — a re-added member signs in again. A deleted user's whole
+ * scope goes with the user (`deleteUserScope`).
+ */
+async function removeOwnMcpAccountsOf(userId: string, projectId: string): Promise<void> {
+  getCredentialStore().deleteUserCredentials((credentialId) => mcpOwnCredentialProjectOf(credentialId) === projectId, userId);
 }
 
 /**

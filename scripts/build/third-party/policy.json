@@ -100,17 +100,6 @@
         { "label": "LICENSE-MIT", "file": "upstream/uv-0.13.9/LICENSE-MIT", "url": "https://raw.githubusercontent.com/astral-sh/uv/0.13.9/LICENSE-MIT", "sha256": "860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c" }
       ]
     },
-    "extism-js": {
-      "name": "extism-js", "version": "v1.7.0", "license": "BSD-3-Clause",
-      "source": "https://github.com/extism/js-pdk/tree/v1.7.0",
-      "files": [{ "label": "LICENSE", "file": "upstream/extism-js-1.7.0/LICENSE", "url": "https://raw.githubusercontent.com/extism/js-pdk/v1.7.0/LICENSE", "sha256": "d01e60805075b591cbecc63b8582788e54e190f699037f1af19fb5294b7a47ab" }]
-    },
-    "binaryen": {
-      "name": "binaryen", "version": "version_133", "license": "Apache-2.0",
-      "source": "https://github.com/WebAssembly/binaryen/tree/version_133",
-      "note": "wasm-merge and wasm-opt",
-      "files": [{ "label": "LICENSE", "file": "upstream/binaryen-133/LICENSE", "url": "https://raw.githubusercontent.com/WebAssembly/binaryen/version_133/LICENSE", "sha256": "64c0d02491e16eced74826440ecd2bcf7722d37fa586faf457b2494293afbffe" }]
-    },
     "github-cli": {
       "name": "GitHub CLI", "version": "2.97.0", "license": "MIT", "apk": "github-cli",
       "source": "https://github.com/cli/cli/tree/v2.97.0",

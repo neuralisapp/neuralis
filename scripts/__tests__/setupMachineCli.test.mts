@@ -149,7 +149,7 @@ describe('bundled desktop setup through the real CLI', () => {
     else expect(commands(f).filter((args) => args[0] === 'pull')).toEqual([]);
     if (prefetch) expect(output).toContain('first desktop open may still wait');
     expect(output).not.toContain('Next, in the app');
-  });
+  }, 30_000);
   it('without Docker ONE early question; Enter = install Docker first: the link, exit 0, nothing written', async () => {
     const f = fixture(false);
     const output = plain(await run(f, [], [[NO_DOCKER, '']]));

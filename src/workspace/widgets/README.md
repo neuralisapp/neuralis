@@ -191,7 +191,8 @@ and `../shell/{StageHost,TiledStage,CanvasStage,PhoneStage,Dock,useDockItems}.ts
   host notification counts (ONE refcounted hub subscription per project, held
   by `../WorkspaceRoot.tsx` above the package provider wrap — never by the
   shell or a dock, which remount when a provider attaches or the layout
-  regroups them — `../notifications/notificationsClient.ts`), a small pill in
+  regroups them — `../notifications/notificationsClient.ts`, which also opens
+  a row's app as it arrives when its type declares `notify.open`), a small pill in
   the ONE lavender unread style (`UNREAD_PILL_STYLE`, shared with the Inbox
   count and the switcher numbers — never a tone colour, so a number costs no
   row read), popping only when a live

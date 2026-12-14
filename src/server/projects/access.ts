@@ -29,7 +29,7 @@ import type { SessionContext } from '@neuralis/package-system/contracts';
 // of `validateProjectInvariants` from `projects/access` keep working.
 export { validateProjectInvariants };
 
-export const PACKAGE_MANAGE_FEATURE = 'packages.manage';
+export const PACKAGE_MANAGE_FEATURE = 'project.packages';
 
 export type ProjectAccessContext = {
   project: ProjectRecord;
@@ -91,7 +91,7 @@ export function canManageProjectRoles(access: Pick<ProjectAccessContext, 'member
 }
 
 /**
- * Package management: the governance flag OR the explicit `packages.manage`
+ * Package management: the governance flag OR the explicit `project.packages`
  * feature. The two-arm shape is load-bearing — dropping the governance arm would
  * strip a hand-made `canManageRoles` role of package management.
  */

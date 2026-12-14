@@ -824,8 +824,15 @@ describe('mint cost — the loaded instance, never a rescan of every scanner', (
     vi.doUnmock('@/server/packages/projectPackages');
     vi.doMock('@/server/config/env', () => ({ getEnv: () => ({ projectsRoot }) }));
     vi.doMock('@/server/logging/setup', () => ({ getLogger: () => ({ child: () => logger }) }));
-    // A runtime with no source-roots service: the drop zone loads (a generic host).
-    vi.doMock('@/server/host/bootstrap', () => ({ getRuntime: async () => ({ whenReady: async () => undefined, services: { get: () => undefined } }) }));
+    // The project's `packages` source with `_packages/` as its one stored folder — the only way the host loads it.
+    const packagesRow = {
+      slug: 'packages', uriRoot: 'packages://', containerRoot: join(projectsRoot, 'proj-1', '_packages'),
+      scope: { kind: 'project' }, plane: 'local', packageFolders: [''], enabled: true, kind: 'folder',
+    };
+    const sourceRoots = { listPackageSourceRoots: async () => [packagesRow], subscribePackageSourceRoots: () => () => undefined };
+    vi.doMock('@/server/host/bootstrap', () => ({
+      getRuntime: async () => ({ whenReady: async () => undefined, services: { get: (id: string) => (id === 'package-source-roots' ? sourceRoots : undefined) } }),
+    }));
     vi.doMock('@/server/store/ProjectStore', () => ({ getProjectById: async () => ({ id: 'proj-1' }) }));
     Scanner = (await import('@/server/packages/ProjectPackageScanner')).ProjectPackageScanner;
     realMint = (await import('../[slug]/app-scope/route')).POST;
@@ -840,7 +847,7 @@ describe('mint cost — the loaded instance, never a rescan of every scanner', (
 
   it('scans once to activate, then 0 scans and 0 scan log lines per widget open', async () => {
     // Spies live in the test: the suite config restores every mock before each one.
-    vi.spyOn(Scanner.prototype, 'startWatching').mockImplementation(() => undefined);
+    vi.spyOn(Scanner.prototype, 'addListener').mockImplementation(() => undefined);
     const scan = vi.spyOn(Scanner.prototype, 'scan');
     // Nothing is loaded until the real activation runs.
     mocks.projectPackageIds = new Map();

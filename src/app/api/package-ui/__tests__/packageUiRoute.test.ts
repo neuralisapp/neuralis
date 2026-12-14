@@ -23,6 +23,9 @@ const mocks = vi.hoisted(() => ({
   user: { id: 'u1', email: 'u@x', name: 'U' } as { id: string; email: string; name: string } | null,
   definition: undefined as unknown,
   attachments: undefined as unknown,
+  /** The install-row reach: `(packageId, caller) → boolean`; default = reaches every project. */
+  reach: ((_id: string, _caller: { projectId?: string; userId?: string }) => true) as (id: string, caller: { projectId?: string; userId?: string }) => boolean,
+  projects: [{ id: 'harlow' }] as Array<{ id: string }>,
 }));
 
 vi.mock('@/server/auth/session', () => ({ getSessionUser: async () => mocks.user }));
@@ -41,8 +44,15 @@ vi.mock('@/server/packages/packageUiModules', async (importOriginal) => {
     // The real predicate also requires deps-discovery membership; the fixture
     // id is not a host dep, so trust alone stands in for it here.
     isNativeBuiltin: (def: PackageDefinition | undefined) => def?.access?.trust === 'native',
+    moduleReachesAnyProject: (id: string, userId: string, projectIds: readonly string[]) =>
+      actual.moduleReachesAnyProject(id, userId, projectIds, (pkg, caller) => (mocks.reach(pkg, caller) ? 'reaches' : 'hidden')),
   };
 });
+
+vi.mock('@/server/packages/packageRecords', () => ({
+  hostPackageReaches: (id: string, caller: { projectId?: string; userId?: string }) => mocks.reach(id, caller),
+}));
+vi.mock('@/server/store/ProjectStore', () => ({ listProjectsForUser: async () => mocks.projects }));
 
 const { GET } = await import('../[hash]/[...path]/route');
 
@@ -93,6 +103,8 @@ beforeEach(() => {
   mocks.user = { id: 'u1', email: 'u@x', name: 'U' };
   mocks.definition = native();
   mocks.attachments = attachments;
+  mocks.reach = () => true;
+  mocks.projects = [{ id: 'harlow' }, { id: 'test' }];
 });
 
 function get(hash: string, path: string[], headers?: Record<string, string>) {
@@ -143,6 +155,17 @@ describe('GET /api/package-ui/{hash}/{path}', () => {
   it('refuses a package that is no longer native — 403', async () => {
     mocks.definition = { ...native(), access: { trust: 'trusted' } };
     expect((await get(moduleHash, ['host.js'])).status).toBe(403);
+  });
+
+  it('a scoped code row: served to a user it reaches in one project, the unknown-hash 404 to a user it reaches nowhere', async () => {
+    // The row reaches `harlow` only — not every project.
+    mocks.reach = (_id, caller) => caller.projectId === 'harlow';
+    expect((await get(moduleHash, ['host.js'])).status).toBe(200);
+    mocks.projects = [{ id: 'test' }];
+    const hidden = await get(moduleHash, ['host.js']);
+    const unknown = await get('0'.repeat(64), ['host.js']);
+    expect(hidden.status).toBe(404);
+    expect(await hidden.text()).toBe(await unknown.text());
   });
 
   it("enforces the lane's OWN per-file cap on the descriptor — 404", async () => {

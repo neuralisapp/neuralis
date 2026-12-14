@@ -12,6 +12,7 @@ import { getSessionUser } from '@/server/auth/session';
 import { tryResolveSessionTicket } from '@/server/auth/sessionTicketAuth';
 import { packageApiChallenge, tryResolvePackageOAuth } from '@/server/auth/packageOAuthAuth';
 import { resolveProjectRoleContext } from '@/server/auth/resolveSessionContext';
+import { narrowToLiveRole } from '@/server/auth/projectRoleContext';
 import { resolveAgentAxis } from '@/server/auth/resolveVerifiedAgentScope';
 import { getRuntime } from '@/server/host/bootstrap';
 import { logRuntimeWait } from '@/server/logging/hostLogger';
@@ -53,6 +54,8 @@ async function handleRequest(
   // recovered from the live stream scope. `ticketSkillId` is audit-only.
   let ticketSession: SessionContext | null = null;
   let ticketSkillId: string | undefined;
+  // A background command's own ticket: its snapshot is narrowed by the CURRENT role below.
+  let ticketShellId: string | undefined;
   // The OAuth-bearer arm's verified grant (null on the cookie and ticket arms).
   let oauth: { session: SessionContext; clientId: string; scope: string } | null = null;
 
@@ -77,6 +80,7 @@ async function handleRequest(
     if (ticketResolve?.kind === 'match') {
       ticketSession = ticketResolve.session;
       ticketSkillId = ticketResolve.skillId;
+      ticketShellId = ticketResolve.shellId;
       user = { id: ticketSession.userId, email: '', name: 'skill-session' };
     } else {
       const oauthResolve = await tryResolvePackageOAuth(req);
@@ -119,12 +123,14 @@ async function handleRequest(
   if (!userRecord || !isActiveUser(userRecord)) {
     return Response.json({ error: 'Account disabled' }, { status: 403 });
   }
-  if (!ticketSession && userRecord.mustChangePassword) {
+  if ((!ticketSession || ticketShellId) && userRecord.mustChangePassword) {
     // The password change rides the host route `/api/admin/users/[id]`, never
-    // this catch-all. Skill-session calls bypass this gate — the user is
-    // operating via an in-progress agent stream, not a fresh login. An OAuth
-    // bearer does NOT: it is a credential held outside any stream, so it gets
-    // the cookie arm's gate.
+    // this catch-all. A STREAM ticket bypasses this gate: it lives only as long
+    // as the agent stream the user is running, and dies with it. A background
+    // command's ticket (`shellId`) and an OAuth bearer do NOT: both are
+    // credentials held outside any live stream, so they get the cookie arm's
+    // gate (a password reset also revokes the command tickets at once, through
+    // the principal revocation's `sessions_reset`).
     return Response.json(
       { error: 'Password change required', code: 'PASSWORD_CHANGE_REQUIRED' },
       { status: 403 },
@@ -295,6 +301,13 @@ async function handleRequest(
     agentAccess = ticketSession.agentAccess;
     try {
       const project = await getProjectById(projectId);
+      if (ticketShellId) {
+        const narrowed = narrowToLiveRole(ticketSession, resolveProjectRoleContext(project, user.id));
+        if (!narrowed) {
+          return Response.json({ error: 'The command\'s user is no longer a member of this project', code: 'not_a_member' }, { status: 403 });
+        }
+        ({ role, priority, rolePriorities, grantedFeatures, agentAccess } = narrowed);
+      }
       if (project?.limits?.spend) spendLimits = project.limits.spend;
       if (project?.limits?.rateLimitRpm != null) llmRateLimitRpm = project.limits.rateLimitRpm;
       if (project?.agentOwnership) agentOwnership = project.agentOwnership;
@@ -396,7 +409,10 @@ async function handleRequest(
         // agent rather than borrowing the request's TARGET as if it acted.
         ...(ticketSession.agentId ? { agentId: ticketSession.agentId } : {}),
         ...(agentId && agentId !== ticketSession.agentId ? { targetAgentId: agentId } : {}),
-        role: ticketSession.role,
+        // The role the call ran under: a background command's is the snapshot
+        // narrowed to the live role above.
+        role,
+        ...(ticketShellId ? { shellId: ticketShellId } : {}),
         skillId: ticketSkillId,
         requestId: ticketSession.requestId,
       },
@@ -446,16 +462,19 @@ async function handleRequest(
       },
       rawRequest: req,
       // Auth-CHANNEL marker (NOT identity): a browser cookie session is
-      // interactive (a human), a skill session ticket is an agent, and so is an
-      // external client's OAuth bearer. Lets a package route grant a human an
+      // interactive (a human); a skill session ticket is an agent; an OAuth
+      // bearer is an external client — the Neuralis CLI's included; a route
+      // reads a grant the person consented to under `person:act` as the
+      // person's own act (`oauthClient.scope`). Lets a package route grant a human an
       // immediate committed structural op while an agent's identical call stays
       // governed (`pending_review`), and keeps the human-only arms human. Cookie
       // ⇒ true; ticket and OAuth ⇒ false. Never forgeable by the request body.
       interactive: !ticketSession && !oauth,
       // Host-only, never forgeable either: the epoch the cookie or the OAuth
       // grant was just verified against (a route minting a long-lived
-      // credential binds it to this), and the OAuth client the grant names —
-      // a consent/audit LABEL, never an authority. The ticket arm carries neither.
+      // credential binds it to this), and the OAuth client and scope the grant
+      // names — the id is a label; the consented scope is the authority. The
+      // ticket arm carries neither.
       ...(ticketSession ? {} : { sessionEpoch: sessionEpochOf(userRecord) }),
       ...(oauth ? { oauthClient: { clientId: oauth.clientId, scope: oauth.scope } } : {}),
     });

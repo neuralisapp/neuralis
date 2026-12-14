@@ -92,13 +92,12 @@ const GLOBAL_CSP = [
  * active-document class as `attachment` (the primary fix, in
  * `packages/brain-core/src/domain/mime.ts`); this header is the second layer.
  *
- * **It is NOT merely a net for a forgetful native author — it is untrusted
- * GUEST containment, which is why it is not deletable on "no native route
- * needs it" grounds.** `PackageWasmRunner` returns the WASM guest's own
- * `PackageRouteResponse` — headers included — and the catch-all forwards any
- * non-JSON content-type verbatim. So an untrusted `_packages/` drop can emit
- * `content-type: text/html` and would otherwise get a live document on the app
- * origin.
+ * **It is NOT merely a net for a forgetful author, which is why it is not
+ * deletable on "no route of ours emits HTML" grounds.** The catch-all forwards
+ * any non-JSON content-type verbatim, and the bytes behind it are not all ours:
+ * brain-core `raw` serves member-written files and the machine-core stream
+ * lane relays the virtual desktop's own HTTP responses, headers included. One mime slip there, or a new route that
+ * echoes stored bytes, would otherwise get a live document on the app origin.
  *
  * Neither layer may be described as sufficient alone: this one is host config a
  * deployment could reorder, and the brain-core one cannot see the wire.

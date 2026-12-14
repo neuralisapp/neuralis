@@ -53,8 +53,8 @@ describe('computeNeuralisExternalPackages (computed serverExternalPackages, D-D)
 
   it('derives the live host list: the 5 tracked builtins plus any machine-local dev deps', () => {
     // The tracked pin stays exact (the 5 shipped builtins); local-source
-    // (file:/link:) deps are a legitimate operator state — `pnpm neuralis:pkg
-    // add --path` writes an uncommitted dep line — and they DO belong on the
+    // (file:/link:) deps are a legitimate operator state — an uncommitted dep
+    // line on this machine — and they DO belong on the
     // externals list (they load in-process like every builtin), so the
     // expectation is 5-tracked ∪ local, never a hardcoded 5 that goes red with
     // dogfood state. See src/testing/hostDepManifests.ts.

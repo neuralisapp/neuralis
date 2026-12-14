@@ -1,0 +1,9 @@
+{
+  "name": "neuralis-platform-packages",
+  "private": true,
+  "description": "Packages installed into this Neuralis host while it runs. The host writes this file; edit it only through the host.",
+  "dependencies": {
+    "u01-registry-tool": "1.0.0",
+    "u01-upload-tool": "file:tarballs/u01-upload-tool-1.0.0.tgz"
+  }
+}

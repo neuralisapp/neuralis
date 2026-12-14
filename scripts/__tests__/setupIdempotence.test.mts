@@ -1499,6 +1499,9 @@ exit 0
     const bin = join(root, 'bin');
     for (const dir of [host, join(home, 'app', 'config'), out, bin]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(host, 'package.json'), JSON.stringify({ name: 'neuralis', version: VERSION, bin: { neuralis: 'bin/neuralis.mjs' } }));
+    // The app service's seccomp profile ships in the host package (`docker/`) and lands beside the compose file.
+    mkdirSync(join(host, 'docker'));
+    writeFileSync(join(host, 'docker', 'seccomp-private-tmp.json'), '{}\n');
     const [app, mcp, sandbox] = await freePorts(3);
     const env = `NEURALIS_IMAGE_TAG=9.9.9\nQDRANT_MODE=skip\nBRAIN_INFRA_MODE=inmemory\nNEURALIS_COMPOSE_PROJECT=neuralis\nNEXTAUTH_SECRET=x\nNEURALIS_APP_PORT=${app}\nMCP_HTTP_PORT=${mcp}\nNEURALIS_MCP_SANDBOX_PORT=${sandbox}\n`;
     writeFileSync(join(out, '.env'), env);
@@ -1532,9 +1535,11 @@ exit 0
       const compose = readFileSync(join(f.out, 'docker-compose.yml'), 'utf8');
       expect(compose).toContain(`      - ${HOST_HOME}/app:/.neuralis/app\n`);
       expect(compose).toContain(`      - ${HOST_HOME}/checkpoints:/.neuralis/checkpoints\n`);
+      expect(compose).toContain(`      - ${HOST_HOME}/packages:/.neuralis/packages\n`);
       expect(compose).toContain(`      - NEURALIS_HOST_HOME=${HOST_HOME}\n`);
       expect(compose).not.toContain(f.home);
       expect(existsSync(join(f.home, 'checkpoints'))).toBe(true);
+      expect(existsSync(join(f.home, 'packages'))).toBe(true);
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }

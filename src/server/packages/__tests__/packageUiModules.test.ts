@@ -20,6 +20,7 @@ import {
   PACKAGE_UI_ROUTE_PREFIX,
   buildUiAttachments,
   hostSheetSources,
+  moduleReachesAnyProject,
   viewUiAttachments,
   type UiAttachmentDeps,
   type UiAttachments,
@@ -270,5 +271,15 @@ describe('buildUiAttachments — union sheet', () => {
     expect(built.modules).toHaveLength(1);
     expect(built.sheet).toBeNull();
     expect(built.sheetError).toBe('UnionSheetCompileFailed');
+  });
+});
+
+describe('moduleReachesAnyProject — the project-less asset GET', () => {
+  const reachOf = (_id: string, caller: { projectId: string }) => (caller.projectId === 'harlow' ? 'reaches' : caller.projectId === 'open' ? 'exempt' : 'hidden') as 'reaches' | 'exempt' | 'hidden';
+  it('serves a caller with ANY reached project and refuses one with none (two-project pair)', () => {
+    expect(moduleReachesAnyProject('harlow-ui', 'u-tom', ['test', 'harlow'], reachOf)).toBe(true);
+    expect(moduleReachesAnyProject('harlow-ui', 'u-tom', ['test'], reachOf)).toBe(false);
+    expect(moduleReachesAnyProject('harlow-ui', 'u-tom', [], reachOf)).toBe(false);
+    expect(moduleReachesAnyProject('builtin-ui', 'u-tom', ['open'], reachOf)).toBe(true);
   });
 });

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "installs": [
+    {
+      "kind": "image",
+      "dir": "/tmp/up042/install",
+      "composeProject": "nrs-u01-042"
+    }
+  ]
+}

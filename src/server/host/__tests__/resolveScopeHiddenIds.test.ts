@@ -3,12 +3,12 @@
  *
  * The stream/overview path consumes the GLOBAL, scope-blind runtime snapshot and
  * is gated ONLY by subtracting this hide-list, so the resolver is the single
- * cross-tenant isolation boundary. Covers all three axes + the registry-read
+ * cross-tenant isolation boundary. Covers every axis + the registry-read
  * fail-soft (an unguarded registry read here would be a stream-breaking DoS).
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import type { PackageDefinition, ScopeOrigin, SourceScope } from '@neuralis/package-system/contracts';
+import { installRowReaches, type CodeReachResolver, type PackageDefinition, type ScopeOrigin, type SourceScope } from '@neuralis/package-system/contracts';
 import { resolveScopeHiddenIds, BUILTIN_PACKAGE_IDS } from '../bootstrap';
 
 const BUILTIN_ID = [...BUILTIN_PACKAGE_IDS][0]!;
@@ -39,12 +39,16 @@ function makeManager(opts: {
 function makeDeps(
   mgr: ReturnType<typeof makeManager>,
   overrides: Record<string, string> = {},
+  codeReach: CodeReachResolver = () => 'exempt',
+  hostedNames: readonly string[] = [],
 ) {
   const logger = { warn: vi.fn() };
   return {
     deps: {
       runtimeManager: mgr,
       getProjectById: vi.fn(async () => ({ packageAccessFeature: overrides })) as never,
+      codeReach,
+      hostedNames: () => hostedNames,
       logger,
     },
     logger,
@@ -56,6 +60,19 @@ const memberCaller = (projectId: string) => ({
   userId: 'u1',
   role: 'member',
   grantedFeatures: [] as string[],
+});
+
+describe('resolveScopeHiddenIds — a hosted name (a code package of a project, user or agent)', () => {
+  it('is a host package: visible where its rows reach, hidden where none does — never by the cross-project axis', async () => {
+    const mgr = makeManager({ projectPkgIds: { p1: [] }, registry: [{ id: 'harlow-tools' }, { id: 'foreign-drop' }] });
+    const reach: CodeReachResolver = (id, caller) => (id !== 'harlow-tools' ? 'exempt' : caller.projectId === 'p1' ? 'reaches' : 'hidden');
+    const { deps } = makeDeps(mgr, {}, reach, ['harlow-tools']);
+    expect([...await resolveScopeHiddenIds(deps, memberCaller('p1'))]).toEqual(['foreign-drop']);
+    expect([...await resolveScopeHiddenIds(deps, memberCaller('p2'))].sort()).toEqual(['foreign-drop', 'harlow-tools']);
+    // Paired control: the same name, not hosted, is a foreign package to every project.
+    const { deps: unhosted } = makeDeps(mgr, {}, reach, []);
+    expect([...await resolveScopeHiddenIds(unhosted, memberCaller('p1'))].sort()).toEqual(['foreign-drop', 'harlow-tools']);
+  });
 });
 
 describe('resolveScopeHiddenIds — Axis 1 scope, on the source\'s plane', () => {
@@ -72,6 +89,27 @@ describe('resolveScopeHiddenIds — Axis 1 scope, on the source\'s plane', () =>
       expect([...hidden], grantedFeatures.join()).toEqual(['dev-pkg']);
     }
     expect([...await resolveScopeHiddenIds(deps, { projectId: 'p1', userId: 'm1', role: 'member', grantedFeatures: [] })], 'owner').toEqual([]);
+  });
+});
+
+describe('resolveScopeHiddenIds — Axis 1 for an INSTALLED package: the record row\'s identity, exactly', () => {
+  it('a member\'s user-scoped install is hidden from a files.readOthers or \'*\' holder\'s agent, who still reads that member\'s SOURCE package; the member and the member\'s agent see it', async () => {
+    const installed = 'notes@npm?project=p1&scope=user&user=m1';
+    const agentInstall = 'notes@npm?project=p1&scope=agent&user=m1&agent=a1';
+    const source = 'repo://notes?project=p1&scope=user&user=m1';
+    const mgr = makeManager({
+      projectPkgIds: { p1: [installed, agentInstall, source] },
+      ownerScopes: { [installed]: { kind: 'user', userId: 'm1' }, [agentInstall]: { kind: 'agent', userId: 'm1', agentId: 'a1' }, [source]: { kind: 'user', userId: 'm1' } },
+      ownerOrigins: { [installed]: { plane: 'local' }, [agentInstall]: { plane: 'local' }, [source]: { plane: 'local' } },
+      registry: [{ id: installed }, { id: agentInstall }, { id: source }],
+    });
+    const { deps } = makeDeps(mgr);
+    for (const grantedFeatures of [['files.readOthers'], ['*']]) {
+      const hidden = await resolveScopeHiddenIds(deps, { projectId: 'p1', userId: 'owner', agentId: 'helper', role: 'owner', grantedFeatures });
+      expect([...hidden].sort(), grantedFeatures.join()).toEqual([agentInstall, installed].sort());
+    }
+    expect([...await resolveScopeHiddenIds(deps, { projectId: 'p1', userId: 'm1', role: 'member', grantedFeatures: [] })], 'the member').toEqual([agentInstall]);
+    expect([...await resolveScopeHiddenIds(deps, { projectId: 'p1', userId: 'm1', agentId: 'a1', role: 'member', grantedFeatures: [] })], 'the member\'s agent').toEqual([]);
   });
 });
 
@@ -102,6 +140,29 @@ describe('resolveScopeHiddenIds — Axis 3 cross-project isolation', () => {
     expect(hidden.has('pkg-a')).toBe(true);
     expect(hidden.has('pkg-b')).toBe(false);
     expect(hidden.has(BUILTIN_ID)).toBe(false);
+  });
+});
+
+describe('resolveScopeHiddenIds — Axis 0 code reach', () => {
+  // The record's answer for BUILTIN_ID: one project row in proj-a, another
+  // user's row — the kernel predicate decides, the resolver only reads it.
+  const rows = [{ scope: { level: 'project', projectId: 'proj-a' } }, { scope: { level: 'user', projectId: 'proj-b', userId: 'jordan' } }] as const;
+  const codeReach: CodeReachResolver = (id, caller) =>
+    id !== BUILTIN_ID ? 'exempt' : rows.some((row) => installRowReaches(row as never, caller)) ? 'reaches' : 'hidden';
+
+  it('hides a code package in the project its rows do not reach and keeps it where they do (two-project pair)', async () => {
+    const mgr = makeManager({ projectPkgIds: { 'proj-a': [], 'proj-b': [] }, registry: [{ id: BUILTIN_ID }] });
+    const { deps } = makeDeps(mgr, {}, codeReach);
+    expect((await resolveScopeHiddenIds(deps, memberCaller('proj-a'))).has(BUILTIN_ID), 'its project').toBe(false);
+    expect((await resolveScopeHiddenIds(deps, memberCaller('proj-c'))).has(BUILTIN_ID), 'another project').toBe(true);
+    expect((await resolveScopeHiddenIds(deps, { ...memberCaller('proj-b'), userId: 'jordan' })).has(BUILTIN_ID), 'its user').toBe(false);
+    expect((await resolveScopeHiddenIds(deps, memberCaller('proj-b'))).has(BUILTIN_ID), 'another user of that project').toBe(true);
+  });
+
+  it('a hidden code package stays hidden when the registry read fails', async () => {
+    const mgr = makeManager({ projectPkgIds: { 'proj-c': [] }, registryThrows: true });
+    const { deps } = makeDeps(mgr, {}, codeReach);
+    expect([...await resolveScopeHiddenIds(deps, memberCaller('proj-c'))]).toEqual([BUILTIN_ID]);
   });
 });
 

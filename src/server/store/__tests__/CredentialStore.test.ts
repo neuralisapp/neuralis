@@ -395,6 +395,24 @@ describe('CredentialStore', () => {
       expect(store.deleteUserScope('u1')).toBe(0);
     });
 
+    it('deleteUserCredentials removes what the selector picks — from one user, or from every user', async () => {
+      await store.writeUser('u1', 'mcp.docs.own.p1.u.accessToken', 'a');
+      await store.writeUser('u1', 'mcp.docs.own.p2.u.accessToken', 'other-project');
+      await store.writeUser('u1', 'llm.openai', 'own-key');
+      await store.writeUser('u2', 'mcp.docs.own.p1.p.accessToken', 'b');
+      const events: string[] = [];
+      store.subscribe((e) => events.push(`${e.kind}:${e.scope}:${e.credentialId}`));
+      const ofP1 = (id: string): boolean => id.includes('.own.p1.');
+
+      expect(store.deleteUserCredentials(ofP1, 'u1')).toBe(1);
+      expect(events).toEqual(['delete:user:u1:mcp.docs.own.p1.u.accessToken']);
+      expect(store.listUser('u2')).toEqual(['mcp.docs.own.p1.p.accessToken']);
+
+      expect(store.deleteUserCredentials(ofP1)).toBe(1);
+      expect(store.listUser('u2')).toEqual([]);
+      expect(store.listUser('u1').sort()).toEqual(['llm.openai', 'mcp.docs.own.p2.u.accessToken']);
+    });
+
     it('deleteUserScope refuses a traversing id before any rm', () => {
       expect(() => store.deleteUserScope('../global')).toThrow();
     });

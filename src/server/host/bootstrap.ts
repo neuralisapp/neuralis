@@ -16,15 +16,14 @@ import { loadRuntimeProvider, resolveServiceProviders } from '@neuralis/package-
 import { collectDeclaredConfigSettings } from '@neuralis/package-system/access';
 import type {
   HostPorts,
-  McpCredentialScopeRef,
-  McpTokenStorePort,
   CredentialScope,
   GitOAuthAppConfigPort,
   GitOAuthProvider,
   PackageDiagnosticsPort,
   RuntimeInstance,
 } from '@neuralis/package-system/contracts';
-import { isMcpSelfScopeCredentialId, GIT_OAUTH_APP_CREDENTIAL_IDS } from '@neuralis/package-system/contracts';
+import { GIT_OAUTH_APP_CREDENTIAL_IDS } from '@neuralis/package-system/contracts';
+import { createMcpTokenStore } from './mcpTokenStore';
 import { type CredentialChangeEvent } from '../store/CredentialStore';
 import { buildCredentialResolver, parseStoreScope } from './credentialResolver';
 import { acquireFileMutex } from '../store/fileMutex';
@@ -41,24 +40,27 @@ import { isPrincipalActive, resolveMemberSession } from '../auth/memberSession';
 import { canGovernUserLive } from '../projects/access';
 import { getEnv } from '../config/env';
 import { getLogger } from '../logging/setup';
-import { listAllActivatedPackages } from '../packages/projectPackages';
+import { listAllActivatedPackages, packageRootTwins } from '../packages/projectPackages';
 import { getPackageRuntimeManager } from '../packages/PackageRuntimeManager';
 import { readBuiltinRemovalProof, reconcileBuiltinGrantChanges } from '../packages/reconcileBuiltinGrantChanges';
 import { peekUiModuleRefusals } from '../packages/packageUiModules';
 import {
-  buildProjectPackage,
   clearProjectPackageCaches,
   listProjectPackageRows,
   rescanProjectPackages,
   setProjectPackageAccessFeature,
-  setProjectPackageTrust,
 } from '../packages/rescanProjectPackages';
-import { canAccessScope, hasFeature } from '@neuralis/package-system';
+import { approveProjectPackageCalls, setProjectPackageTrustWithCalls } from '../packages/packageCallApprovals';
+import { hasFeature } from '@neuralis/package-system';
+import { canReachPackageOwner } from '../packages/installedRoots';
 import { setOutboundAllowedHostsSource } from '@neuralis/package-system/web-common';
-import { setKernelTunablesSource } from '@neuralis/package-system/contracts';
-import { BUILTIN_PACKAGE_IDS, BUILTIN_ROOTS, HOST_ROOT, RUNTIME_INSTALL_DISCOVERY, readBuiltinManifests } from './builtinSlots';
+import { setKernelTunablesSource, type CodeReachResolver, type PackageDefinition } from '@neuralis/package-system/contracts';
+import { BUILTIN_LOAD_OPTIONS, BUILTIN_PACKAGE_IDS, enforceBuiltinLoadModes, BUILTIN_ROOTS, HOST_ROOT, RUNTIME_INSTALL_DISCOVERY, codeReachOf, hostedNames, isHostedName, readBuiltinManifests } from './builtinSlots';
 import { BUILD_VALIDATE_RECORD, DISABLED_BUILTINS_KEY, admitBuiltins, optionalBuiltinIds, readBuildRefusals, readDisabledBuiltins } from './buildRefusals';
-import { createHostPlatformPackages, prepareRuntimePackages } from '../packages/install/hostPlatformPackages';
+import { createHostPlatformPackages, hostedRuntimeRows, prepareRuntimePackages } from '../packages/install/hostPlatformPackages';
+import { getPackageConfig, readPackageRowConfig, setPackageConfig } from '../packages/usecases/packageConfig';
+import { callPackageRoute } from '../packages/usecases/packageAppCall';
+import { mcpHttpPort } from '../mcp/mcpBaseUrl';
 import { initHostIdentity } from './HostIdentity';
 import { claimAllDeclaredDataFormats, dataFormatRefusalCode, type DataFormatRefusalCode } from '../store/dataFormats';
 import { startNotificationMaterializer } from '../notifications/materializer';
@@ -80,10 +82,13 @@ export interface ScopeHiddenCaller {
 
 /**
  * Resolve the set of loaded package ids HIDDEN for a per-stream agent caller,
- * across THREE axes — the single cross-tenant isolation boundary for the
+ * across FOUR axes — the single cross-tenant isolation boundary for the
  * stream/overview path (which consumes the GLOBAL, scope-blind runtime
  * snapshot and is gated ONLY by subtracting this hide-list):
- *   1. scope — a source-owned (WASM/markdown) package whose owning source is
+ *   0. code reach — a code package whose runtime install rows reach no
+ *      caller of this project, user and agent (`codeReachOf` → `hidden`); the
+ *      builtin exemption of axes 1 and 3 holds only for the rest.
+ *   1. scope — a source-owned (project or markdown) package whose owning source is
  *      user/agent-scoped is hidden unless the caller can access that scope.
  *   2. base-access feature — a package declaring `requires.accessFeature` (or a
  *      `ProjectRecord.packageAccessFeature` override) is hidden unless the caller
@@ -96,13 +101,19 @@ export interface ScopeHiddenCaller {
  *      workspace Packages panel. Canonical visibility predicate (inverse of
  *      `buildScopedSnapshot`): `BUILTIN_PACKAGE_IDS.has(id) || projectPkgIds.has(id)`.
  *
- * Extracted from the bootstrap closure so the three axes are unit-testable
+ * Extracted from the bootstrap closure so the axes are unit-testable
  * without a live host. Deps are injected for testing.
  */
 export async function resolveScopeHiddenIds(
   deps: {
     runtimeManager: ReturnType<typeof getPackageRuntimeManager>;
     getProjectById: typeof getProjectById;
+    /** The install record's answer per code package (`codeReachOf`); required — no resolver is never `exempt`. */
+    codeReach: CodeReachResolver;
+    /** The names the package runners host now (`builtinSlots.hostedNames`): host packages, judged by `codeReach` alone. */
+    hostedNames: () => readonly string[];
+    /** A hosted name's definition at the level the caller reaches (`hosted.definitionFor`): its gate is that level's. */
+    levelDefinition?: (id: string, caller: { projectId: string; userId: string; agentId?: string }) => PackageDefinition | undefined;
     logger: { warn: (msg: string, meta?: Record<string, unknown>) => void };
   },
   input: ScopeHiddenCaller,
@@ -112,12 +123,22 @@ export async function resolveScopeHiddenIds(
   const projectPkgIds = mgr.getProjectPackageIds(input.projectId);
   const grantedFeatures = [...(input.grantedFeatures ?? [])];
 
+  // Axis 0 — code reach: a code package loaded from runtime install rows of
+  // which none reaches this caller is hidden like a foreign project's package.
+  // The builtin exemption below holds only for what the record calls `exempt`.
+  const caller = { projectId: input.projectId, userId: input.userId, ...(input.agentId ? { agentId: input.agentId } : {}) };
+  const hosted = deps.hostedNames();
+  for (const id of [...BUILTIN_PACKAGE_IDS, ...hosted]) {
+    if (deps.codeReach(id, caller) === 'hidden') hidden.add(id);
+  }
+
   // Axis 1 — scope (source-owned packages only; builtins exempt).
   for (const id of projectPkgIds) {
     if (BUILTIN_PACKAGE_IDS.has(id)) continue;
     const owner = mgr.getPackageOwnerScope(input.projectId, id);
     if (!owner) continue; // no owner scope ⇒ implicit project ⇒ visible
-    const ok = canAccessScope(
+    const ok = canReachPackageOwner(
+      id,
       owner,
       { userId: input.userId, agentId: input.agentId, role: input.role, grantedFeatures },
       'read',
@@ -137,10 +158,10 @@ export async function resolveScopeHiddenIds(
     const defs = new Map(mgr.getRegistry().listPackages().map((d) => [d.id, d] as const));
 
     // Axis 2 — base-access feature (manifest ∪ host override; builtins INCLUDED).
-    const candidates = new Set<string>([...BUILTIN_PACKAGE_IDS, ...projectPkgIds]);
+    const candidates = new Set<string>([...BUILTIN_PACKAGE_IDS, ...hosted, ...projectPkgIds]);
     for (const id of candidates) {
       if (hidden.has(id)) continue;
-      const manifestFeature = defs.get(id)?.requires?.accessFeature;
+      const manifestFeature = (deps.levelDefinition?.(id, caller) ?? defs.get(id))?.requires?.accessFeature;
       // Mutable overrides belong to the exact host-stamped runtime instance.
       const overrideFeature = overrides[id];
       for (const feature of [manifestFeature, overrideFeature]) {
@@ -153,8 +174,9 @@ export async function resolveScopeHiddenIds(
 
     // Axis 3 — cross-project isolation: hide every registry package that is
     // neither a builtin nor owned by THIS project (Set union ⇒ re-adds harmless).
+    // A hosted name is a host package: axis 0 judged its reach.
     for (const id of defs.keys()) {
-      if (BUILTIN_PACKAGE_IDS.has(id)) continue;
+      if (BUILTIN_PACKAGE_IDS.has(id) || hosted.includes(id)) continue;
       if (!projectPkgIds.has(id)) hidden.add(id);
     }
   } catch (err) {
@@ -310,9 +332,11 @@ export async function getRuntime(): Promise<RuntimeInstance> {
     const turnedOff = readDisabledBuiltins(platformConfig.get(DISABLED_BUILTINS_KEY), optionalBuiltinIds(builtinManifests));
     if (turnedOff.malformed) logger.warn('disabledBuiltinPackages is no list of package names — every builtin is loaded', { key: DISABLED_BUILTINS_KEY });
     if (turnedOff.ignored.length > 0) logger.warn('disabledBuiltinPackages names packages that cannot be turned off — ignored', { ignored: turnedOff.ignored });
+    // A runtime package whose bytes are not the approved ones: refused like a builtin, logged by its own check.
+    const runtimeRefused = prepareRuntimePackages(logger);
     const { admitted: builtinPackages, refused: refusedBuiltins, keyCollisions } = admitBuiltins(
       builtinManifests,
-      buildRecord.kind === 'record' ? buildRecord.refused : [],
+      [...(buildRecord.kind === 'record' ? buildRecord.refused : []), ...runtimeRefused],
       (key) => platformConfig.getRegisteredSetting(key)?.declaredBy,
       turnedOff.disabled,
       RUNTIME_INSTALL_DISCOVERY.installed,
@@ -322,6 +346,7 @@ export async function getRuntime(): Promise<RuntimeInstance> {
     }
     for (const refusal of refusedBuiltins) {
       if (refusal.reason === 'disabled') logger.info('builtin package turned off (disabledBuiltinPackages) — the platform runs without it', { ...refusal });
+      else if (runtimeRefused.some((r) => r.packageId === refusal.packageId)) continue;
       else logger.error('builtin package refused — the platform runs without it', { ...refusal });
     }
 
@@ -532,81 +557,17 @@ export async function getRuntime(): Promise<RuntimeInstance> {
     // AUTHORITY is established at the single feature-gated flow-initiation
     // call site + the captured-flow callback (R4) — never widen the call
     // surface.
-    const mcpScopeAddress = (scope: McpCredentialScopeRef): string =>
-      scope.kind === 'user' ? `users/${scope.userId}` : scope.kind === 'project' ? `projects/${scope.projectId}` : 'global';
-    const assertMcpCredentialId = (credentialId: string): void => {
-      if (!isMcpSelfScopeCredentialId(credentialId)) {
-        throw Object.assign(new Error(`mcp credential id not allowed: ${credentialId}`), {
-          code: 'credential_id_not_allowed',
-        });
-      }
-    };
-    const mcpTokenStore: McpTokenStorePort = {
-      async readScoped(scope, credentialId) {
-        assertMcpCredentialId(credentialId);
-        // Use-limit gate: sidecar env/token reads never traverse the resolver,
-        // so this is their (grant-time) counting point — without it the
-        // "MCP-sidecar secrets count at grant time" statement would be false.
-        return gatedCredentialRead(
-          credentialId,
-          {
-            scopeKey: mcpScopeAddress(scope),
-            userId: scope.kind === 'user' ? scope.userId : undefined,
-          },
-          async () => {
-            const store = getCredStore();
-            if (scope.kind === 'user') return store.readUser(scope.userId, credentialId);
-            if (scope.kind === 'project') return store.read(scope.projectId, credentialId);
-            return store.readGlobal(credentialId);
-          },
-        );
-      },
-      async writeScoped(scope, credentialId, value, actorUserId) {
-        assertMcpCredentialId(credentialId);
-        if (typeof value !== 'string' || !value.trim() || value.length > 16384) {
-          throw Object.assign(new Error('invalid credential value'), { code: 'invalid_value' });
-        }
-        const store = getCredStore();
-        if (scope.kind === 'user') await store.writeUser(scope.userId, credentialId, value.trim());
-        else if (scope.kind === 'project') await store.write(scope.projectId, credentialId, value.trim());
-        else await store.writeGlobal(credentialId, value.trim());
-        onAuditEvent({
-          action: 'mcp.credential_write',
-          userId: actorUserId,
-          target: credentialId,
-          details: { scope: mcpScopeAddress(scope) },
-        });
-      },
-      async deleteScoped(scope, credentialId, actorUserId) {
-        assertMcpCredentialId(credentialId);
-        const store = getCredStore();
-        const deleted =
-          scope.kind === 'user'
-            ? await store.deleteUser(scope.userId, credentialId)
-            : scope.kind === 'project'
-              ? await store.delete(scope.projectId, credentialId)
-              : await store.deleteGlobal(credentialId);
-        if (deleted) {
-          onAuditEvent({
-            action: 'mcp.credential_delete',
-            userId: actorUserId,
-            target: credentialId,
-            details: { scope: mcpScopeAddress(scope) },
-          });
-        }
-        return deleted;
-      },
-    };
+    const mcpTokenStore = createMcpTokenStore({ store: getCredStore, gatedCredentialRead, onAuditEvent });
 
     // R2b (scope-guarding-magpie) — the host-side resolver that answers, per
     // stream, "which loaded package ids are HIDDEN for this caller?". The
-    // three-axis cross-tenant isolation boundary lives in the exported
+    // four-axis cross-tenant isolation boundary lives in the exported
     // `resolveScopeHiddenIds` (module scope, unit-tested); the closure only
     // binds the live host deps. The manager is fetched per call (created
     // lazily). Hidden ≠ [OFF]: the caller never learns the package exists.
     const scopeHiddenResolver = (input: ScopeHiddenCaller): Promise<Set<string>> =>
       resolveScopeHiddenIds(
-        { runtimeManager: getPackageRuntimeManager(), getProjectById, logger },
+        { runtimeManager: getPackageRuntimeManager(), getProjectById, codeReach: codeReachOf, hostedNames, levelDefinition: (id, caller) => peekRuntime()?.hosted.definitionFor(id, caller)?.definition, logger },
         input,
       );
 
@@ -649,17 +610,21 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       sessionResolver: { resolveProjectMember: resolveMemberSession },
       scopeHidden: scopeHiddenResolver,
       // Project-package governance the admin routes reach (the dashboard
-      // Rescan/Clear-cache buttons, the project Packages list, trust, build and
+      // Rescan/Clear-cache buttons, the project Packages list, trust and
       // the access feature — for the CLI and an agent's session too). Each
       // re-derives `canManagePackages` FRESH inside the shared host fn.
       packageMaintenance: {
         rescanProject: (userId, projectId) => rescanProjectPackages(userId, projectId),
         clearRuntimeCaches: (userId, projectId) => clearProjectPackageCaches(userId, projectId),
         listProjectPackages: (userId, projectId) => listProjectPackageRows(userId, projectId),
-        setPackageTrust: (userId, projectId, packageId, trust, via) => setProjectPackageTrust(userId, projectId, packageId, trust, via),
-        buildPackage: (userId, projectId, packageId, via) => buildProjectPackage(userId, projectId, packageId, via),
+        setPackageTrust: (userId, projectId, packageId, trust, calls, via) => setProjectPackageTrustWithCalls(userId, projectId, packageId, trust, calls, via),
+        approvePackageCalls: (userId, projectId, packageId, calls, via) => approveProjectPackageCalls(userId, projectId, packageId, calls, via),
         setPackageAccessFeature: (userId, projectId, packageId, featureId, via) => setProjectPackageAccessFeature(userId, projectId, packageId, featureId, via),
+        getPackageConfig: (userId, projectId, target) => getPackageConfig(userId, projectId, target),
+        setPackageConfig: (userId, projectId, target, key, value, via) => setPackageConfig(userId, projectId, target, key, value, via),
       },
+      // The settings a loaded package's texts and adopted offers are filled in with, for the row reaching the caller.
+      packageRowConfig: { readPackageRowConfig: (caller, packageId) => readPackageRowConfig(caller, packageId) },
       // Consequences of an agent create/delete whose `canAccessAgent` gate has
       // already passed. `agentOwnership` lives on the PROJECT record, which no
       // package store can reach, so without these a deleted agent's entry
@@ -709,6 +674,7 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       credentialStore: getCredStore(),
       credentialUseAdmin: { rules: credentialUseRules, usage: credentialUsageStore, excludedIds: credentialUseGate.excludedIds },
       packageDiagnostics: getPackageDiagnosticsPort(),
+      packageRootTwins,
       governance,
       platformConfig,
       // Who is online: the in-memory client registry the `/api/events` hub
@@ -719,6 +685,9 @@ export async function getRuntime(): Promise<RuntimeInstance> {
         appRoot: env.appRoot, builtinManifests, refusedBuiltins, packageDiagnostics: getPackageDiagnosticsPort(), configGet: (key) => platformConfig.get(key),
         configKeyOwner: (key) => platformConfig.getRegisteredSetting(key)?.declaredBy, runtimeProviderRoot: packageRoots.get(runtimeProviderId)!, audit: onAuditEvent,
       }),
+      // A runner-hosted package's `appcall`: the SAME usecase a frame's call
+      // takes, under the live caller's session, its declared calls approving.
+      packageAppCall: (input) => callPackageRoute({ ...input, origin: { kind: 'runner' }, method: 'neuralis/route', params: input.target }),
       presence: {
         list: async (viewer, query) => {
           const project = await getProjectById(viewer.projectId);
@@ -728,8 +697,8 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       },
     };
 
-    // The runtime install record's peer links, before any package is imported.
-    prepareRuntimePackages(env.appRoot, logger);
+    // The runtime packages' byte check and peer links ran before `admitBuiltins` above (its
+    // refusals ride the builtin ones), so a package whose bytes are not the approved ones is never imported.
     // Register raw manifest keys before importing any provider module.
     const runtimeProvider = await loadRuntimeProvider(packageRoots.get(runtimeProviderId)!);
     const instance = await runtimeProvider.boot({
@@ -739,7 +708,7 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       hostId: 'neuralis',
       builtinPackages,
       refusedBuiltins,
-      packageRoots,
+      packageRoots, builtinLoadOptions: BUILTIN_LOAD_OPTIONS,
       logger,
       config: { get: (key: string) => platformConfig.get(key) },
       hostPorts,
@@ -749,12 +718,16 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       routeLogger: getRouteLogger(),
       routeSlowMsSource,
       installedPackagesProvider: listAllActivatedPackages,
+      codeReach: codeReachOf,
       removedBuiltinPackageIds: await readBuiltinRemovalProof(env.appRoot, BUILTIN_PACKAGE_IDS),
+      hostedRows: await hostedRuntimeRows(logger),
+      hostListenPorts: [env.port, mcpHttpPort()],
     });
     state.instance = instance;
     // The provider answers before init/start; the post-load format claims need
     // its evaluated package definitions.
     await instance.whenReady();
+    await enforceBuiltinLoadModes(instance.getLoader(), BUILTIN_LOAD_OPTIONS, logger);
 
     // Every package the loader evaluated has declared its record kinds: claim
     // them all (stop on newer data or on a pending offline upgrade) and fail
@@ -772,7 +745,7 @@ export async function getRuntime(): Promise<RuntimeInstance> {
       details: { mode: 'stream-scope-ticket' },
     });
 
-    // A builtin `pnpm neuralis:pkg add|remove` moved in or out of the deps
+    // A code package installed or removed (at runtime, or built into the image)
     // brings or takes its default role grants in every existing project (the
     // usecase owns the rule). A builtin the runtime REFUSED at this boot is
     // still a dependency: its manifest keeps its features provided.
@@ -866,7 +839,16 @@ export function getPackageDiagnosticsPort(): PackageDiagnosticsPort {
     return state.instance;
   };
   return {
-    listDefinitions: () => requireReady().getLoader().listLoaded(),
+    listDefinitions: (caller) => {
+      const instance = requireReady();
+      const loaded = instance.getLoader().listLoaded();
+      if (!caller) return loaded;
+      return loaded.flatMap((definition) => {
+        if (!isHostedName(definition.id)) return [definition];
+        const level = instance.hosted.definitionFor(definition.id, caller);
+        return level ? [level.definition] : [];
+      });
+    },
     health: async () => requireReady().health(),
     uiModuleRefusals: () => peekUiModuleRefusals(),
   };

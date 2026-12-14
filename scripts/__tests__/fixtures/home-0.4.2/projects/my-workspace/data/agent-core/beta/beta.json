@@ -1,0 +1,59 @@
+{
+  "id": "beta",
+  "projectId": "my-workspace",
+  "userId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "name": "Beta",
+  "slug": "beta",
+  "config": {
+    "systemPrompt": {
+      "mode": "custom",
+      "custom": ""
+    },
+    "tools": {
+      "mode": "all"
+    },
+    "packages": {
+      "overrides": {
+        "u01-upload-tool": {
+          "enabled": false
+        },
+        "data://u01-rootmarket?project=my-workspace&scope=project": {
+          "enabled": false
+        }
+      }
+    },
+    "settings": {},
+    "mcp": {
+      "servers": [
+        {
+          "serverId": "fixture-shared",
+          "name": "Fixture Shared",
+          "transport": "streamable-http",
+          "provenance": "user-added",
+          "scope": "user",
+          "url": "https://example.com/mcp",
+          "headers": {
+            "x-fixture": "u01"
+          },
+          "headerRefs": {
+            "x-api-key": "mcp.fixture-shared.header.X_API_KEY"
+          }
+        },
+        {
+          "serverId": "fixture-scopeless",
+          "name": "Fixture Scopeless",
+          "transport": "streamable-http",
+          "provenance": "user-added",
+          "url": "https://example.org/mcp",
+          "headerRefs": {
+            "x-api-key": "mcp.fixture-scopeless.header.X_API_KEY"
+          }
+        }
+      ]
+    },
+    "appearance": {}
+  },
+  "createdAt": "2026-12-09T19:34:11.913Z",
+  "updatedAt": "2026-12-09T19:37:34.028Z",
+  "formatVersion": 3
+}

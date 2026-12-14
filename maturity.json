@@ -77,7 +77,7 @@
       }
     ]
   },
-  "asOf": "2026-11-02",
+  "asOf": "2026-12-13",
   "pages": {
     "getting-started/maturity": {
       "form": "table"
@@ -222,10 +222,9 @@
       "label": "stable",
       "score": 85,
       "gates": [],
-      "summary": "One manifest contract for installed, sandboxed and markdown-only packages, with schema-first tools, feature-gated routes, path policies, connectors and UI surfaces validated at load.",
+      "summary": "One manifest contract for installed, project and markdown-only packages, with schema-first tools, feature-gated routes, path policies, connectors and UI surfaces validated at load.",
       "limits": [
-        "Source packages are markdown only; code from a synced source runs only when an owner flags that source as a package source, and then in the WebAssembly sandbox.",
-        "Below native trust, package code runs only in the WebAssembly sandbox, which offers no process execution.",
+        "A project or source package contributes no tools, routes or lifecycle code; those need an installed package.",
         "Events, config settings, provided services and prebuilt UI modules are honoured only for native packages.",
         "Tool names are global per deployment; there is no per-package tool namespace."
       ]
@@ -301,7 +300,7 @@
       "limits": [
         "Sign-in is email and password; single sign-on (OIDC, SAML) is not available.",
         "The host access plane runs confined on a Linux kernel (Linux or WSL2) and, measured on one Windows 11 machine, inside the Windows sandbox; on a macOS machine the sandbox is not yet proven, so its device runs only its owner's own commands, not yet run live there.",
-        "A package added to the host dependencies runs in-process with full native trust; vet it like any dependency.",
+        "A package added to the host dependencies runs in-process with full native trust; vet it like any dependency. A code package for one project, person or agent runs confined in that level's package runner, on a Linux host only, without main-window UI or realtime channels.",
         "Encrypted credentials depend on the master key file; back it up with the data directory."
       ]
     },
@@ -328,7 +327,7 @@
       "summary": "Neuralis runs on your own computer without Docker: one window of tabs with a tray, the same host the image runs, its vector store and this computer as your device, with installers for Windows, Linux and macOS.",
       "limits": [
         "The installers and the self-update have not been run from a published release on a clean machine yet.",
-        "The Windows and macOS builds are unsigned, and the macOS build is a preview that has not run on an installed Mac.",
+        "The macOS build is an unsigned preview that has not run on an installed Mac; Windows SmartScreen may still ask on the first downloads of the signed Windows installer while the release builds reputation.",
         "Windows is built for x64 only."
       ]
     },
@@ -450,7 +449,7 @@
       "label": "stable",
       "score": 90,
       "gates": [],
-      "summary": "Each agent's gated tools are served to outside MCP clients with OAuth 2.1 or per-agent keys, and agents use external MCP servers and interactive MCP App cards.",
+      "summary": "Each agent's gated tools are served to outside MCP clients with OAuth 2.1 or per-agent keys, and agents use external MCP servers — added for one agent, for one member or for the whole project, signed in with each member's own account or one shared account — and interactive MCP App cards.",
       "limits": [
         "Keep the MCP port private unless remote MCP clients are intended.",
         "Treat a per-agent MCP key like its creator's own credential.",
@@ -492,11 +491,11 @@
       "label": "stable",
       "score": 85,
       "gates": [],
-      "summary": "Skills, rules, agents and instruction files in the Claude Code, Cursor, Codex, Gemini and Copilot conventions load straight from any synced source, without an install step and under the same scope as every other package.",
+      "summary": "Skills, and the rule, agent and instruction files that carry an `id` or `name`, in the Claude Code, Cursor, Codex, Gemini and Copilot folder conventions load straight from a folder source on the server or a paired device, or from a virtual desktop's agent folders, without an install step and under the same scope as every other package.",
       "limits": [
-        "Imported content is markdown only: hooks and MCP server definitions in a foreign layout are not loaded.",
+        "Imported content is markdown only: a foreign hook is counted but never runs, and a plugin's MCP servers arrive as offers, off until adopted, never started on their own.",
         "Rules are always on; glob-scoped rules are not supported.",
-        "Skill arguments and per-skill model preferences from other ecosystems are accepted but not applied."
+        "Claude Code's `$0`, `$ARGUMENTS[N]` and `$name` and Gemini's `{{args}}` skill arguments are not filled, and a per-skill model preference from another ecosystem is not applied."
       ]
     },
     {
@@ -504,16 +503,16 @@
       "kind": "topic",
       "title": "Marketplace",
       "label": "preview",
-      "score": 70,
+      "score": 65,
       "gates": [
         "G-c"
       ],
-      "summary": "The marketplace registers or uploads packages, vets them in stages, serves them with integrity digests and a signed revocation feed, and is used through a CLI and an MCP registry facet.",
+      "summary": "The marketplace lists packages with their staged vetting results, serves element documents and a signed revocation feed, and is used through a read-only CLI and an MCP registry facet.",
       "limits": [
         "The marketplace is not publicly hosted; it runs as a local deployment only.",
         "The marketplace never assigns trust; trust stays the installing host's decision.",
-        "Direct uploads are declarative only; packages that carry code publish through npm.",
-        "Publisher sign-in with GitHub is not available."
+        "There is no publishing channel yet, and package files are not stored or served.",
+        "Sign-in with GitHub is not available."
       ]
     }
   ]

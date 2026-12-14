@@ -82,7 +82,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getPackageAssetScopeAuthority } from './PackageAssetScopeAuthority';
-import { getDefinitionGeneration } from './packageVisibility';
+import { getDefinitionGeneration, hostedCallerLevel, isHostedUnreached } from './packageVisibility';
 import { getCommunityPackageRegistry } from './runtime';
 import { getPackageRuntimeManager } from './PackageRuntimeManager';
 import { ensureProjectPackagesLoaded } from './projectPackages';
@@ -145,10 +145,15 @@ export async function handlePackageAppPubGet(
   //      AND still be the SAME definition object the scope was minted against.
   //      Drift (update / reload / uninstall) revokes the whole scope, so the
   //      entry lane 410s on its next request too.
+  //      A hosted name is judged at the level the record's caller reaches
+  //      (the STORED verified agent): another level adopted keeps the scope,
+  //      the caller's level gone revokes it.
   await ensureProjectPackagesLoaded(record.projectId);
-  const definition = getCommunityPackageRegistry()
+  const registered = getCommunityPackageRegistry()
     .listPackages()
     .find((candidate) => candidate.id === record.packageId);
+  const level = registered ? hostedCallerLevel(record.packageId, record, registered) : undefined;
+  const definition = registered && !isHostedUnreached(level) ? (level?.definition ?? registered) : undefined;
   if (!definition) {
     authority.revoke(record.handle);
     return notFound();

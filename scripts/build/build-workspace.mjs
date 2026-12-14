@@ -1,57 +1,31 @@
 #!/usr/bin/env node
 /**
- * build-workspace.mjs — the image's ONE build workspace: how a registered
- * package that lives OUTSIDE this repository joins the same install, build and
- * deploy as the platform's own packages.
+ * build-workspace.mjs — the image build's helpers, run with bare node by the
+ * builder (`neuralis/Dockerfile`, and an npm install folder's generated
+ * Dockerfile) and imported by the host's setup for the checks it runs first.
  *
  * THE LOCAL-SOURCE RULE (canonical statement — every other site points here):
  * a host dependency whose spec starts with `file:` or `link:` is a LOCAL SOURCE.
- * Only the operator tooling writes it (`pnpm neuralis:pkg add --path|--tarball`,
- * the git.md §4.5 carve-out). It is part of THIS machine's image — the generated
- * compose hands each one to the build as a named context, the build installs and
- * builds it like a workspace package, and `pnpm deploy` copies it into the
- * runner's `node_modules/<name>` as a real directory — but it is never part of a
- * PUBLIC artifact: never committed (lock or manifest), never in an npm tarball
- * (the host `prepack` guard refuses), never in a test universe that pins the
- * shippable set. Shipping to the public and running here are different planes.
- *
- * Shared by two sides, so the slot order can never disagree:
- * - the HOST (`scripts/setup/compose.mts` via `setup.mts --compose-only`, which
- *   `pnpm neuralis:rebuild` re-runs before every build; `pkg.mts`) plans the
- *   sources and validates them before anything is written;
- * - the BUILDER (`neuralis/Dockerfile`, and an npm install folder's derived image
- *   for `operator-install`) runs the subcommands below with bare node.
+ * It is never part of a PUBLIC artifact: never committed (lock or manifest),
+ * never in an npm tarball (the host `prepack` guard refuses), never in a test
+ * universe that pins the shippable set. The image build no longer builds one
+ * either: a package from a folder or a tarball joins the host with `neuralis
+ * package install`, and `neuralis rebuild` burns the record's PINNED rows into
+ * this machine's image (`burn` below) — a folder source stays a development
+ * copy the running host serves.
  *
  * Plain ESM, so the host's command spelling (`scripts/cli/spelling.mts`) is
  * not importable here: a message the builder prints names the neutral
- * `neuralis <verb>`, and the one host-side planner, `planLocalSources`, takes
- * the host's spelling as an argument.
- *
- * Layout inside the build: every directory source is a workspace MEMBER at
- * `/src/local/<dir-name>/` (the 12.x `pnpm deploy` refuses any lock path outside
- * the workspace, so a source cannot stay where the host has it); a tarball is a
- * prebuilt, registry-shaped input at `/src/local-tgz/<dir-name>.tgz` and is never
- * rebuilt. The build-side copy of the host manifest points each spec there; the
- * host file itself is never touched.
- *
- * What a context carries: the WHOLE source directory as the daemon receives it
- * (the directory's own `.dockerignore` decides, as for any named context) —
- * dependency trees, VCS folders and build outputs are dropped here before
- * anything else sees them (`DROPPED_DIRS`), and a symlink that leaves the
- * package is refused, because it would dangle inside the build.
+ * `neuralis <verb>`.
  *
  * Subcommands (builder):
- *   stage <ws-dir> <slots-dir> <out-dir>   place the sources, rewrite the manifests
  *   scope-routes <buildlock-dir> <tracked> <ws> <npmrc>  exit 1 when a private scope the build needs (lock, manifest or the private-scope record) has no .npmrc route
- *   verify-lock <tracked> <current> <ws>   every tracked resolution survives
- *   lock-base <buildlock-dir> <tracked> <ws>  exit 0 iff the exported lock fits this tracked lock, these local packages and the staged tarballs
- *   export-lock <lock> <tracked> <out-dir> write the lock + the tracked lock's sha256
  *   build-package <kernel-root>            build ONE workspace member (cwd)
  *   ui-compat <deploy-root> <kernel-root> <out-file>
- *   validate <deploy-root> <kernel-root> <host-manifest> <lock> <out-file>
+ *   validate <deploy-root> <kernel-root> <host-manifest> <lock|-> <out-file> [<burn.json>]
  *   release-age-excludes <npmrc>           the private scopes' minimumReleaseAge exclusions
  *   overrides <pnpm-workspace.yaml> <deploy-root>
- *   operator-install <ctx-dir> <host-root> <npmrc>  the derived image's operator packages (`operatorInstall`)
+ *   operator-install <ctx-dir> <host-root> <npmrc>  burn the record's pinned packages into the image (`operatorInstall`)
  */
 
 import { spawnSync } from 'node:child_process';
@@ -59,178 +33,24 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   readlinkSync,
-  realpathSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/** Named-context slots the Dockerfile declares (`localpkg0` … `localpkg7`). */
-export const LOCAL_SOURCE_SLOTS = 8;
-
-/** Where the sources sit inside the build workspace (relative to its root). */
-export const LOCAL_DIR = 'local';
-export const LOCAL_TGZ_DIR = 'local-tgz';
-
-/**
- * What a folder source never brings into the build — the repository's own
- * `.dockerignore` rule for its packages: dependency trees, VCS and store
- * folders, and every build output (the build rebuilds it; a stale `dist/` or a
- * `.tsbuildinfo` would ship deleted files or make an incremental compile emit
- * nothing).
- */
-const DROPPED_DIRS = new Set(['node_modules', '.git', '.pnpm-store', 'dist', '.next', '.test-dist']);
-export const isDropped = (name) => DROPPED_DIRS.has(name) || name.endsWith('.tsbuildinfo');
-
-/** Dependency maps whose `file:`/`link:` specs must resolve inside the build. */
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
-
-/** First-level folders the package loader reads at runtime — each must be in `files`. */
-export const RUNTIME_DIRS = [
-  'dist', 'app', 'tools', 'skills', 'workflows', 'rules', 'instructions', 'agents', 'docs', 'team', 'commands',
-];
 
 export function isLocalSourceSpec(spec) {
   return typeof spec === 'string' && (spec.startsWith('file:') || spec.startsWith('link:'));
-}
-
-/** `@scope/name` → `scope__name`: a fixed, space-free directory name inside the build. */
-export function localSourceDirName(name) {
-  return name.replace(/^@/, '').replace(/\//g, '__');
-}
-
-/** The local sources of a host manifest, sorted by name — the slot order on both sides. */
-export function listLocalSources(hostManifest) {
-  const deps = hostManifest?.dependencies ?? {};
-  return Object.keys(deps)
-    .filter((name) => isLocalSourceSpec(deps[name]))
-    .sort()
-    .map((name) => {
-      const spec = deps[name];
-      const path = spec.replace(/^(file|link):/, '');
-      return { name, spec, path, kind: path.endsWith('.tgz') ? 'tgz' : 'dir' };
-    });
-}
-
-/**
- * Plan the named contexts for the host manifest at `hostDir`: one slot per local
- * source, in `listLocalSources` order. Every problem is collected, so one run
- * names them all. `spell` is how the host prints a verb (`spell` in
- * scripts/cli/spelling.mts); without one, the neutral `neuralis <verb>`.
- */
-export function planLocalSources(hostManifest, hostDir, fs = { existsSync, statSync, realpathSync }, spell = (verb) => `neuralis ${verb}`) {
-  const sources = [];
-  const errors = [];
-  const listed = listLocalSources(hostManifest);
-  if (listed.length > LOCAL_SOURCE_SLOTS) {
-    errors.push(
-      `${listed.length} local packages are registered, the build takes at most ${LOCAL_SOURCE_SLOTS} ` +
-        `(neuralis/Dockerfile localpkg0…localpkg${LOCAL_SOURCE_SLOTS - 1}) — remove one with ${spell('pkg remove <name>')}`,
-    );
-  }
-  const seenDirNames = new Map();
-  listed.forEach((source, slot) => {
-    const hostPath = resolve(hostDir, source.path);
-    const dirName = localSourceDirName(source.name);
-    const clash = seenDirNames.get(dirName);
-    if (clash) errors.push(`${source.name} and ${clash} map to the same build directory "${dirName}" — rename one`);
-    seenDirNames.set(dirName, source.name);
-    if (!fs.existsSync(hostPath)) {
-      errors.push(
-        `${source.name}: Could not install from "${hostPath}" as it does not exist ` +
-          `(${source.spec} in the install folder's package.json) — restore it, or run: ${spell(`pkg remove ${source.name}`)}`,
-      );
-      return;
-    }
-    const real = fs.realpathSync(hostPath);
-    const isDir = fs.statSync(real).isDirectory();
-    if (source.kind === 'tgz' && isDir) {
-      errors.push(`${source.name}: ${hostPath} ends in .tgz but is a directory`);
-      return;
-    }
-    if (source.kind === 'dir' && !isDir) {
-      errors.push(`${source.name}: ${hostPath} is not a directory (a packed package must end in .tgz)`);
-      return;
-    }
-    sources.push({
-      slot,
-      name: source.name,
-      spec: source.spec,
-      kind: source.kind,
-      hostPath,
-      dirName,
-      contextDir: source.kind === 'dir' ? real : dirname(real),
-      ...(source.kind === 'tgz' ? { fileName: basename(real) } : {}),
-    });
-  });
-  return { sources, errors };
-}
-
-/**
- * The build-side manifest of ONE local package, and every reason it cannot be
- * built. A `file:`/`link:` spec that leaves the package is rewritten when it
- * names another registered local source and refused otherwise — pnpm itself
- * accepts it silently and links a target that does not exist in the build.
- * A directory source must carry `build`, and `build:ui` when it declares
- * `neuralis.app.module`; a tarball arrives built.
- *
- * `ctx`: { name, kind, hostPackageDir, registered: Map<host abs path, dirName> }
- */
-export function prepareLocalManifest(manifest, ctx) {
-  const problems = [];
-  const next = JSON.parse(JSON.stringify(manifest ?? {}));
-  if (next.name !== ctx.name) {
-    problems.push(`${ctx.name}: its package.json is named "${next.name ?? '(none)'}"`);
-  }
-  for (const field of DEP_FIELDS) {
-    const deps = next[field];
-    if (!deps || typeof deps !== 'object') continue;
-    for (const [dep, spec] of Object.entries(deps)) {
-      if (!isLocalSourceSpec(spec)) continue;
-      const target = resolve(ctx.hostPackageDir, spec.replace(/^(file|link):/, ''));
-      const inside = target === ctx.hostPackageDir || target.startsWith(ctx.hostPackageDir + sep);
-      if (inside) continue;
-      const sibling = ctx.registered.get(target);
-      if (sibling) {
-        deps[dep] = `file:../${sibling}`;
-        continue;
-      }
-      problems.push(
-        `${ctx.name}: ${field}["${dep}"] = "${spec}" points outside the package and at no registered local ` +
-          `package — the platform packages arrive as peerDependencies (the build workspace provides them); ` +
-          `register a sibling with neuralis pkg add --path, or depend on it through a registry`,
-      );
-    }
-  }
-  if (ctx.kind === 'dir') {
-    const scripts = next.scripts ?? {};
-    if (typeof scripts.build !== 'string') problems.push(`${ctx.name}: package.json declares no "build" script`);
-    if (next.neuralis?.app?.module && typeof scripts['build:ui'] !== 'string') {
-      problems.push(`${ctx.name}: declares neuralis.app.module but no "build:ui" script (neuralis-build ui)`);
-    }
-  }
-  return { manifest: next, problems };
-}
-
-/** First-level runtime folders a package ships but its `files` whitelist omits. */
-export function filesWhitelistProblems(manifest, pkgDir, fs = { existsSync }) {
-  const files = Array.isArray(manifest?.files) ? manifest.files : null;
-  if (!files || files.length === 0) {
-    return ['declares no `files` whitelist — packing would ship the whole folder; start with "dist"'];
-  }
-  const roots = new Set(files.filter((f) => !f.startsWith('!')).map((f) => f.split('/')[0]));
-  return RUNTIME_DIRS.filter((dir) => fs.existsSync(join(pkgDir, dir)) && !roots.has(dir)).map(
-    (dir) => `ships a "${dir}/" folder that \`files\` does not list — its contributions would be missing from an install`,
-  );
 }
 
 /**
@@ -392,7 +212,7 @@ export function unroutedPrivateScopes({ lockTexts, manifests, npmrcText, record 
   return out.sort((a, b) => a.scope.localeCompare(b.scope));
 }
 
-/** One refusal line for an `unroutedPrivateScopes` entry — the build and `pkg add` print the same. */
+/** One refusal line for an `unroutedPrivateScopes` entry — the image build and the burn print the same. */
 export function describeUnroutedScope(u) {
   return (
     `${u.scope} (${u.packages.join(', ')}) is served by ${u.origins.join(', ')}: add "${u.scope}:registry=${u.origins[0]}/" ` +
@@ -401,23 +221,27 @@ export function describeUnroutedScope(u) {
 }
 
 /**
- * THE PRIVATE-SCOPE RECORD (`<NEURALIS_HOME>/build/private-scopes.json`, beside
- * the kept build lock, so it reaches the build in the same named context): every
- * scope this machine has ever seen served by a private registry — a build
- * `.npmrc` route, or a kept lock's tarball off the public registry — with its
- * origins and when it was first seen. The lock is pruned when the package that
- * needed the scope goes, and the operator may unset the `.npmrc`; the record
- * outlives both, so a later package depending on that scope is refused instead
- * of being asked of the public registry. It is fed before every build
- * (`resolveBuildInputs`, before the kept lock can be replaced) and never pruned
- * automatically: a scope that is public now is forgotten by deleting its entry
- * from the file.
+ * THE PRIVATE-SCOPE RECORD (`<NEURALIS_HOME>/app/config/private-scopes.json`,
+ * where the running host reads it; the build reads the copy setup places beside
+ * the kept build lock in `<NEURALIS_HOME>/build`, so it reaches the build in the
+ * same named context — `app/config` is never a build context): every scope this
+ * machine has ever seen served by a private registry — a build `.npmrc` route,
+ * or a kept lock's tarball off the public registry — with its origins and when
+ * it was first seen. The lock is pruned when the package that needed the scope
+ * goes, and the operator may unset the `.npmrc`; the record outlives both, so a
+ * later package depending on that scope is refused instead of being asked of
+ * the public registry. It is fed before every build (`resolveBuildInputs`,
+ * before the kept lock can be replaced) and never pruned automatically: a scope
+ * that is public now is forgotten by deleting its entry from the file.
  *
  * The boundary: a scope this machine never saw served privately is
  * indistinguishable from a public scope — its first resolve depends on the
  * operator's `.npmrc`.
  */
 export const PRIVATE_SCOPES_FILE = 'private-scopes.json';
+
+/** Where an operator edits the record (the build's copy is rewritten from it before every build). */
+const RECORD_AT = `<NEURALIS_HOME>/app/config/${PRIVATE_SCOPES_FILE}`;
 
 const SCOPE_NAME = /^@[a-z0-9][a-z0-9._-]*$/i;
 
@@ -537,72 +361,6 @@ export async function validatePackageRoots(roots, providerRoot, kernelRoot) {
   return out;
 }
 
-/** A lock line without its peer-context suffixes: `5.0.3(vite@8.3.1(esbuild@0.28.2))` → `5.0.3`. */
-function withoutPeerContext(line) {
-  let out = line;
-  for (let prev = ''; prev !== out; ) {
-    prev = out;
-    out = out.replace(/\([^()]*\)/g, '');
-  }
-  return out;
-}
-
-/** A lock text without its `importers:` sections (every document) — those are compared per entry. */
-function withoutImporters(text) {
-  const out = [];
-  let inImporters = false;
-  for (const line of text.split('\n')) {
-    if (/^\S/.test(line)) inImporters = line === 'importers:';
-    if (!inImporters) out.push(line);
-  }
-  return out.join('\n');
-}
-
-/**
- * A snapshot's reachability flag, not a resolution: a local package that needs a
- * dependency the tracked graph reaches only optionally turns `x:\n    optional: true`
- * into `x: {}` — no version moves. Snapshot entries sit at two spaces, their flag at
- * four; a `peerDependenciesMeta` flag (eight) is untouched.
- */
-function withoutOptionalFlag(lines) {
-  return lines.filter((line) => line !== '    optional: true').map((line) => (/^  \S.*: \{\}$/.test(line) ? line.slice(0, -3) : line));
-}
-
-/**
- * Tracked `packages:`/`snapshots:` lines a resolved lock lost (multiset): empty
- * = every tracked resolution survived. Compared VERSION-wise — a local package
- * can widen the peer context of a shared dependency (an optional peer it brings
- * into the graph lands in the suffix), and it can make a tracked optional-only
- * dependency required (`withoutOptionalFlag`); neither moves a version. The importers
- * are not part of this multiset: a context-free `version:` line from one
- * importer could stand in for another's, so `importerLockDrift` compares them
- * entry by entry.
- *
- * @param {string} trackedText
- * @param {string} currentText
- * @returns {string[]}
- */
-export function lostLockLines(trackedText, currentText) {
-  const count = new Map();
-  for (const line of withoutOptionalFlag(withoutImporters(currentText).split('\n')).map(withoutPeerContext)) count.set(line, (count.get(line) ?? 0) + 1);
-  const lost = [];
-  for (const line of withoutOptionalFlag(withoutImporters(trackedText).split('\n')).map(withoutPeerContext)) {
-    const left = count.get(line) ?? 0;
-    if (left === 0) lost.push(line);
-    else count.set(line, left - 1);
-  }
-  return lost;
-}
-
-/** Add the `local/*` member glob to a pnpm-workspace.yaml text (only when sources exist). */
-export function withLocalMemberGlob(yamlText) {
-  const marker = /^packages:\n/m;
-  if (!marker.test(yamlText)) throw new Error('pnpm-workspace.yaml has no top-level `packages:` list');
-  const next = yamlText.replace(marker, `packages:\n  - '${LOCAL_DIR}/*'\n`);
-  if (next.split(`- '${LOCAL_DIR}/*'`).length !== 2) throw new Error('local member glob not inserted exactly once');
-  return next;
-}
-
 export function sha256Text(text) {
   return createHash('sha256').update(text).digest('hex');
 }
@@ -610,7 +368,7 @@ export function sha256Text(text) {
 /**
  * One `"name": "spec"` line inserted at the top of a manifest's `dependencies`
  * object, as TEXT: a parse → stringify round trip would reflow the whole file,
- * and `pkg remove` restores the previous bytes by deleting exactly that line.
+ * and every other line of the file keeps its bytes.
  */
 export function insertDependencyLine(content, name, spec) {
   const match = content.match(/^([ \t]*)"dependencies"\s*:\s*\{\s*\n([ \t]*)/m);
@@ -635,25 +393,6 @@ function writeJson(path, value) {
   writeFileSync(path, text);
 }
 
-/** Symlinks under `root` whose target leaves `root` (they would dangle in the build). */
-function escapingSymlinks(root) {
-  const out = [];
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const abs = join(dir, entry.name);
-      if (entry.isSymbolicLink()) {
-        const target = readlinkSync(abs);
-        const resolved = isAbsolute(target) ? target : resolve(dir, target);
-        if (resolved !== root && !resolved.startsWith(root + sep)) out.push(relative(root, abs));
-      } else if (entry.isDirectory()) {
-        walk(abs);
-      }
-    }
-  };
-  walk(root);
-  return out;
-}
-
 /** The single top-level directory npm/pnpm pack writes (`package/` by convention). */
 export function unpackTarball(file, into) {
   const tmp = mkdtempSync(join(dirname(into), '.unpack-'));
@@ -664,91 +403,14 @@ export function unpackTarball(file, into) {
   return { root: join(tmp, tops[0]), cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
 }
 
-function stage(wsDir, slotsDir, outDir) {
-  const hostManifest = readJson(join(wsDir, 'neuralis', 'package.json'));
-  const listed = listLocalSources(hostManifest);
-  const workspaceYaml = readFileSync(join(wsDir, 'pnpm-workspace.yaml'), 'utf8');
-  mkdirSync(join(outDir, 'neuralis'), { recursive: true });
-  mkdirSync(join(outDir, LOCAL_DIR), { recursive: true });
-  mkdirSync(join(outDir, LOCAL_TGZ_DIR), { recursive: true });
-  mkdirSync(join(outDir, 'local-manifests', LOCAL_DIR), { recursive: true });
-
-  if (listed.length === 0) {
-    writeJson(join(outDir, 'neuralis', 'package.json'), hostManifest);
-    writeFileSync(join(outDir, 'pnpm-workspace.yaml'), workspaceYaml);
-    console.log('[build-workspace] no local packages');
-    return;
+/** A lock line without its peer-context suffixes: `5.0.3(vite@8.3.1(esbuild@0.28.2))` → `5.0.3`. */
+function withoutPeerContext(line) {
+  let out = line;
+  for (let prev = ''; prev !== out; ) {
+    prev = out;
+    out = out.replace(/\([^()]*\)/g, '');
   }
-
-  const problems = [];
-  if (listed.length > LOCAL_SOURCE_SLOTS) {
-    problems.push(`${listed.length} local packages, the build takes at most ${LOCAL_SOURCE_SLOTS}`);
-  }
-  // Host paths are compared, never read: a relative spec resolves against a
-  // fixed stand-in for the host's neuralis/ folder, consistently on both sides.
-  const hostDir = '/host/neuralis';
-  const registered = new Map(listed.map((s) => [resolve(hostDir, s.path), localSourceDirName(s.name)]));
-  const nextHost = JSON.parse(JSON.stringify(hostManifest));
-  let members = 0;
-
-  listed.slice(0, LOCAL_SOURCE_SLOTS).forEach((source, slot) => {
-    const dirName = localSourceDirName(source.name);
-    const slotDir = join(slotsDir, String(slot));
-    const hasContext = existsSync(slotDir) && readdirSync(slotDir).length > 0;
-    if (!hasContext) {
-      problems.push(
-        `${source.name}: the build received no context for ${source.spec} — run neuralis rebuild ` +
-          '(it regenerates the compose build contexts before building)',
-      );
-      return;
-    }
-    if (source.kind === 'tgz') {
-      const file = join(slotDir, basename(source.path));
-      if (!existsSync(file)) {
-        problems.push(`${source.name}: ${basename(source.path)} is not in its build context`);
-        return;
-      }
-      const unpacked = unpackTarball(file, join(outDir, LOCAL_TGZ_DIR, dirName));
-      try {
-        const { problems: own } = prepareLocalManifest(readJson(join(unpacked.root, 'package.json')), {
-          name: source.name, kind: 'tgz', hostPackageDir: resolve(hostDir, dirname(source.path)), registered,
-        });
-        problems.push(...own);
-      } finally {
-        unpacked.cleanup();
-      }
-      cpSync(file, join(outDir, LOCAL_TGZ_DIR, `${dirName}.tgz`));
-      nextHost.dependencies[source.name] = `file:../${LOCAL_TGZ_DIR}/${dirName}.tgz`;
-      return;
-    }
-    const target = join(outDir, LOCAL_DIR, dirName);
-    cpSync(slotDir, target, {
-      recursive: true,
-      verbatimSymlinks: true,
-      filter: (src) => src === slotDir || !isDropped(basename(src)),
-    });
-    const escaping = escapingSymlinks(target);
-    if (escaping.length > 0) {
-      problems.push(`${source.name}: symlink(s) leave the package and would dangle in the build: ${escaping.join(', ')}`);
-    }
-    const prepared = prepareLocalManifest(readJson(join(target, 'package.json')), {
-      name: source.name, kind: 'dir', hostPackageDir: resolve(hostDir, source.path), registered,
-    });
-    problems.push(...prepared.problems);
-    writeJson(join(target, 'package.json'), prepared.manifest);
-    writeJson(join(outDir, 'local-manifests', LOCAL_DIR, dirName, 'package.json'), prepared.manifest);
-    nextHost.dependencies[source.name] = `file:../${LOCAL_DIR}/${dirName}`;
-    members += 1;
-  });
-
-  if (problems.length > 0) {
-    console.error('[build-workspace] the local packages cannot be built:');
-    for (const p of problems) console.error(`  - ${p}`);
-    process.exit(1);
-  }
-  writeJson(join(outDir, 'neuralis', 'package.json'), nextHost);
-  writeFileSync(join(outDir, 'pnpm-workspace.yaml'), members > 0 ? withLocalMemberGlob(workspaceYaml) : workspaceYaml);
-  console.log(`[build-workspace] ${listed.length} local package(s): ${listed.map((s) => s.name).join(', ')}`);
+  return out;
 }
 
 /**
@@ -791,165 +453,6 @@ function importerEntries(lockText) {
 }
 
 /**
- * How a resolve departs from the tracked lock's importers, entry by entry over
- * every importer this build workspace holds: `moved` = a tracked
- * `(dependency, specifier, version)` that changed or vanished; `unlocked` = a
- * dependency the tracked lock does not carry, in ANY importer but a local
- * package's own (`local/*`, resolved in-build by design) — a registry
- * dependency enters through the tracked lock (the zero-local build refuses it
- * frozen), never floats in here. The host's lines for the local packages
- * themselves carry build-side specs and are skipped on both sides.
- *
- * @param {string} trackedText
- * @param {string} currentText
- * @param {Set<string>} localNames
- * @param {(importer: string) => boolean} [importerPresent]
- * @returns {{ moved: string[]; unlocked: string[] }}
- */
-export function importerLockDrift(trackedText, currentText, localNames, importerPresent = (_importer) => true) {
-  const tracked = importerEntries(trackedText);
-  const current = importerEntries(currentText);
-  const moved = [];
-  const unlocked = [];
-  for (const [key, t] of tracked) {
-    if (!importerPresent(t.importer) || localNames.has(t.name)) continue;
-    const c = current.get(key);
-    if (!c) moved.push(`${key}: ${t.specifier} ${t.version} → (gone)`);
-    else if (c.specifier !== t.specifier || c.version !== t.version) {
-      moved.push(`${key}: ${t.specifier} ${t.version} → ${c.specifier} ${c.version}`);
-    }
-  }
-  for (const [key, c] of current) {
-    if (tracked.has(key) || localNames.has(c.name)) continue;
-    if (c.importer.startsWith(`${LOCAL_DIR}/`)) continue;
-    unlocked.push(key);
-  }
-  return { moved: moved.sort(), unlocked: unlocked.sort() };
-}
-
-function verifyLock(trackedPath, currentPath, wsRoot) {
-  const present = (importer) => existsSync(join(wsRoot, importer === '.' ? '' : importer, 'package.json'));
-  const trackedText = readFileSync(trackedPath, 'utf8');
-  const currentText = readFileSync(currentPath, 'utf8');
-  const localNames = new Set(listLocalSources(readJson(join(wsRoot, 'neuralis', 'package.json'))).map((s) => s.name));
-  const { moved, unlocked } = importerLockDrift(trackedText, currentText, localNames, present);
-  if (unlocked.length > 0) {
-    console.error(`[build-workspace] dependency not in the tracked lock (${unlocked.length}) — run pnpm install on the host and commit pnpm-lock.yaml:`);
-    for (const entry of unlocked.slice(0, 20)) console.error(`  - ${entry}`);
-    process.exit(1);
-  }
-  const lost = [...moved, ...lostLockLines(trackedText, currentText)];
-  if (lost.length > 0) {
-    console.error(`[build-workspace] the local packages' resolve changed ${lost.length} tracked lock entr(ies):`);
-    for (const line of lost.slice(0, 20)) console.error(`  - ${line}`);
-    console.error('  Their own dependencies must not move a version the tracked pnpm-lock.yaml pins.');
-    process.exit(1);
-  }
-  console.log('[build-workspace] every tracked lock entry survived the local resolve');
-}
-
-/**
- * The tarballs a kept build lock pins whose staged bytes no longer match. A
- * tarball is staged at a version-free path (`local-tgz/<dir>.tgz`), so a
- * repacked package lands on the SAME path; the kept lock still carries the old
- * sha512, and pnpm fails `ERR_PNPM_TARBALL_INTEGRITY` instead of re-resolving.
- * A folder member needs no such check: its entry is a directory resolution with
- * no integrity, and a changed `package.json` is re-read by the non-frozen
- * install (measured on pnpm 12.6.0).
- *
- * @returns {string[]} one line per stale tarball, naming it
- */
-export function staleLockedTarballs(lockText, wsRoot) {
-  const stale = [];
-  const re = /resolution: \{integrity: (sha512-[A-Za-z0-9+/=]+), tarball: file:(local-tgz\/[^,}\s]+)\}/g;
-  for (const m of lockText.matchAll(re)) {
-    const [, integrity, rel] = m;
-    const file = join(wsRoot, rel);
-    if (!existsSync(file)) continue;
-    const actual = `sha512-${createHash('sha512').update(readFileSync(file)).digest('base64')}`;
-    if (actual !== integrity) stale.push(`${rel}: the kept lock pins ${integrity.slice(0, 19)}…, the staged tarball is ${actual.slice(0, 19)}…`);
-  }
-  return stale;
-}
-
-/** The importer keys of a lock, every document (`.`, `neuralis`, `local/<dir>`, …). */
-function lockImporters(lockText) {
-  const out = new Set();
-  let inImporters = false;
-  for (const line of lockText.split('\n')) {
-    if (/^\S/.test(line)) {
-      inImporters = line === 'importers:';
-      continue;
-    }
-    const m = inImporters ? line.match(/^ {2}(\S.*?):(\s.*)?$/) : null;
-    if (m) out.add(m[1].replace(/^'|'$/g, ''));
-  }
-  return out;
-}
-
-/**
- * Why a kept build lock does not describe THIS build's workspace, or [] when it
- * does. It fits only when its importers are exactly the ones the build holds (the
- * tracked importers present here, plus every `local/<dir>` member) and its host
- * importer names exactly the local packages the host manifest registers. A
- * removed local package otherwise stays in the lock with its own dependencies,
- * which a non-frozen install keeps resolving — a private one included.
- *
- * @returns {string[]}
- */
-export function lockImporterMismatch(keptText, trackedText, wsRoot) {
-  const present = (importer) => existsSync(join(wsRoot, importer === '.' ? '' : importer, 'package.json'));
-  const current = new Set([...lockImporters(trackedText)].filter(present));
-  const localRoot = join(wsRoot, LOCAL_DIR);
-  if (existsSync(localRoot)) {
-    for (const dir of readdirSync(localRoot)) {
-      if (existsSync(join(localRoot, dir, 'package.json'))) current.add(`${LOCAL_DIR}/${dir}`);
-    }
-  }
-  const kept = lockImporters(keptText);
-  const problems = [];
-  const gone = [...kept].filter((i) => !current.has(i)).sort();
-  const added = [...current].filter((i) => !kept.has(i)).sort();
-  if (gone.length > 0) problems.push(`it holds importer(s) this build does not: ${gone.join(', ')}`);
-  if (added.length > 0) problems.push(`this build holds importer(s) it does not: ${added.join(', ')}`);
-  const hostManifest = join(wsRoot, 'neuralis', 'package.json');
-  const registered = existsSync(hostManifest) ? listLocalSources(readJson(hostManifest)).map((s) => s.name).sort() : [];
-  const locked = [...importerEntries(keptText).values()]
-    .filter((e) => e.importer === 'neuralis' && e.version.startsWith('file:'))
-    .map((e) => e.name)
-    .sort();
-  if (registered.join('\n') !== locked.join('\n')) {
-    problems.push(`its host importer names the local package(s) [${locked.join(', ')}], the host registers [${registered.join(', ')}]`);
-  }
-  return problems;
-}
-
-function lockBase(buildlockDir, trackedPath, wsRoot = process.cwd()) {
-  const lock = join(buildlockDir, 'pnpm-lock.yaml');
-  const recorded = join(buildlockDir, 'tracked-lock.sha256');
-  if (!existsSync(lock) || !existsSync(recorded)) process.exit(1);
-  const trackedText = readFileSync(trackedPath, 'utf8');
-  if (readFileSync(recorded, 'utf8').trim() !== sha256Text(trackedText)) {
-    console.log('[build-workspace] exported build lock is for another tracked lock — resolving fresh');
-    process.exit(1);
-  }
-  const mismatch = lockImporterMismatch(readFileSync(lock, 'utf8'), trackedText, wsRoot);
-  if (mismatch.length > 0) {
-    console.log('[build-workspace] exported build lock is for another set of local packages — resolving fresh:');
-    for (const line of mismatch) console.log(`  - ${line}`);
-    process.exit(1);
-  }
-  const stale = staleLockedTarballs(readFileSync(lock, 'utf8'), wsRoot);
-  if (stale.length > 0) {
-    console.log(`[build-workspace] exported build lock pins ${stale.length} tarball(s) that changed since — resolving fresh:`);
-    for (const line of stale) console.log(`  - ${line}`);
-    process.exit(1);
-  }
-  console.log('[build-workspace] exported build lock fits — the local packages resolve from it');
-  process.exit(0);
-}
-
-/**
  * Refuse before pnpm touches the network when a private scope this build needs
  * has no route in the build `.npmrc` (`unroutedPrivateScopes`): the evidence is
  * the tracked and kept locks, the host and local manifests (a tarball's from
@@ -960,34 +463,20 @@ function scopeRoutes(buildlockDir, trackedPath, wsRoot, npmrcPath) {
   try {
     record = readPrivateScopeRecord(buildlockDir);
   } catch (err) {
-    console.error(`[build-workspace] the private-scope record ${err instanceof Error ? err.message : String(err)} (<NEURALIS_HOME>/build/${PRIVATE_SCOPES_FILE})`);
+    console.error(`[build-workspace] the private-scope record ${err instanceof Error ? err.message : String(err)} (the copy of ${RECORD_AT})`);
     process.exit(1);
   }
-  const lockTexts = [trackedPath, join(buildlockDir, 'pnpm-lock.yaml')].filter((p) => existsSync(p)).map((p) => readFileSync(p, 'utf8'));
-  const localRoot = join(wsRoot, LOCAL_DIR);
-  const tgzRoot = join(wsRoot, LOCAL_TGZ_DIR);
-  const manifestPaths = [
-    join(wsRoot, 'neuralis', 'package.json'),
-    ...(existsSync(localRoot) ? readdirSync(localRoot).map((dir) => join(localRoot, dir, 'package.json')) : []),
-  ];
-  const manifests = [
-    ...manifestPaths.filter((p) => existsSync(p)).map(readJson),
-    ...(existsSync(tgzRoot) ? readdirSync(tgzRoot).filter((f) => f.endsWith('.tgz')).map((f) => readTarballManifest(join(tgzRoot, f))) : []),
-  ].filter(Boolean);
+  const lockTexts = [trackedPath].filter((p) => existsSync(p)).map((p) => readFileSync(p, 'utf8'));
+  const hostManifest = join(wsRoot, 'neuralis', 'package.json');
+  const manifests = existsSync(hostManifest) ? [readJson(hostManifest)] : [];
   const npmrcText = npmrcPath && existsSync(npmrcPath) ? readFileSync(npmrcPath, 'utf8') : '';
   const unrouted = unroutedPrivateScopes({ lockTexts, manifests, npmrcText, record });
   if (unrouted.length === 0) return;
   console.error('[build-workspace] a private scope has no registry route — pnpm would ask the PUBLIC registry for it, so nothing is resolved:');
   for (const u of unrouted) console.error(`  - ${describeUnroutedScope(u)}`);
-  console.error('  Or remove the package that needs it: neuralis pkg remove <name>');
-  if (unrouted.some((u) => record.has(u.scope))) console.error(`  A recorded scope that is public now: delete its entry from <NEURALIS_HOME>/build/${PRIVATE_SCOPES_FILE} (the record never forgets one by itself).`);
+  console.error('  Or remove the package that needs it: neuralis package remove <name>');
+  if (unrouted.some((u) => record.has(u.scope))) console.error(`  A recorded scope that is public now: delete its entry from ${RECORD_AT} (the record never forgets one by itself).`);
   process.exit(1);
-}
-
-function exportLock(lockPath, trackedPath, outDir) {
-  mkdirSync(outDir, { recursive: true });
-  cpSync(lockPath, join(outDir, 'pnpm-lock.yaml'));
-  writeFileSync(join(outDir, 'tracked-lock.sha256'), `${sha256Text(readFileSync(trackedPath, 'utf8'))}\n`);
 }
 
 function run(cmd, args, cwd = process.cwd(), shell = false) {
@@ -1019,10 +508,10 @@ function buildPackage(kernelRoot, cwd = process.cwd(), runCommand = run, package
 }
 
 // ---------------------------------------------------------------------------
-// The operator image (the npm install folder's derived image)
+// The burn: the record's pinned packages, installed into this machine's image
 // ---------------------------------------------------------------------------
 
-/** Where the derived image installs the operator packages — a root of its own, never the image's. */
+/** Where the burn installs the record's packages — a root of its own, never the image's. */
 export const OPERATOR_ROOT = '_operator';
 
 /**
@@ -1050,49 +539,162 @@ export function failedInstallNames(log) {
   return [...names];
 }
 
+/** The burn's input, written by the host's setup (`planBurn`, scripts/setup/compose.mts) into the build context. */
+export const BURN_FILE = 'burn.json';
+
+/** What the burn installed, in the image's build report (`neuralis rebuild` moves the record's rows by it). */
+export const BURNED_FILE = 'burned.json';
+
+const byCodeUnit = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+function hashTreeInto(hash, abs, rel) {
+  for (const entry of readdirSync(abs, { withFileTypes: true }).sort(byCodeUnit)) {
+    const path = join(abs, entry.name);
+    const name = rel === '' ? entry.name : `${rel}/${entry.name}`;
+    if (entry.isSymbolicLink()) {
+      hash.update(`link\0${name}\0${readlinkSync(path)}\0`);
+    } else if (entry.isDirectory()) {
+      hash.update(`dir\0${name}\0`);
+      hashTreeInto(hash, path, name);
+    } else if (entry.isFile()) {
+      const bytes = readFileSync(path);
+      hash.update(`file\0${name}\0${bytes.length}\0`);
+      hash.update(bytes);
+    } else {
+      hash.update(`other\0${name}\0`);
+    }
+  }
+}
+
 /**
- * THE OPERATOR INSTALL — one layer of the derived image an npm install folder
- * runs (`planOperatorImage`, scripts/setup/compose.mts, writes its Dockerfile
- * and copies this file beside it). `<ctxDir>/operator.json` carries the folder's
- * own dependency lines but `neuralis`, verbatim — the list `pkg add` validated —
- * and `<ctxDir>/slots/<n>/` each local source (`listLocalSources` order, the same
- * slots as the image build). They install into `<hostRoot>/_operator`, a root of
- * their own: an npm install inside the image's root, which has no lockfile, would
- * re-resolve the deployed tree. Each is then linked at `<hostRoot>/node_modules/<name>`
- * (the `--pkg` bind target, `packageBindTarget`) and its line added to the host
- * manifest discovery reads. Peers are never installed and a second copy of an
- * image `@neuralis/*` package is refused, so the parent walk
- * `_operator/node_modules` → `node_modules` reaches the image's ONE kernel. The
- * proof the image itself is untouched: every `@neuralis/*` manifest byte-equal
- * before and after. Floors, before npm touches a network: EVERY scope the
- * private-scope record holds needs its `.npmrc` route (with no lock, the
- * dependencies a registry package pulls in are unknown until npm asks a
- * registry), and the release-age floor holds for every scope but the privately
- * routed ones. Throws, naming every problem; the build fails with no half image.
+ * sha256 (hex) over a package's tree — the record's `contentHash` formula
+ * (`src/server/packages/install/runtimeIntegrity.ts` `packageContentHash`; a
+ * drift test holds the two equal). Plain ESM here, because the image layer runs
+ * it with bare node.
+ */
+export function treeContentHash(dir) {
+  const hash = createHash('sha256');
+  hashTreeInto(hash, dir, '');
+  return hash.digest('hex');
+}
+
+/**
+ * Whether the burn needs the native build tools: a registry line resolves in
+ * the build (unknown, so yes); a stored tree only when its bytes run an install
+ * script (`treeInstallScripts` — the one predicate setup's plan asks too).
  *
- * @param {string} ctxDir
+ * @param {string} ctxDir  `burn.json`
+ * @param {string} treesDir  the store root the trees are read from — the burn's
+ *   inputs are each a mount of its stage's name, so `trees` sits beside `burn`
+ * @returns {boolean}
+ */
+export function burnNeedsBuildTools(ctxDir, treesDir = join(dirname(ctxDir), 'trees')) {
+  const burn = readJson(join(ctxDir, BURN_FILE));
+  if (Object.keys(burn.dependencies ?? {}).length > 0) return true;
+  return Object.values(burn.trees ?? {}).some((dir) => treeInstallScripts(join(treesDir, dir)).length > 0);
+}
+
+const INSTALL_SCRIPT_NAMES = ['preinstall', 'install', 'postinstall'];
+
+/**
+ * The packages of a stored tree that run an install script when npm rebuilds it — the tree's own manifest and every
+ * package under its `node_modules` (links skipped): a `pre/install/postinstall` script, `gypfile`, or npm's implicit
+ * one, a root `binding.gyp`. Read off the bytes the approval hashed, never a lock. Cost: one manifest read per package.
+ * @param {string} tree
+ * @returns {string[]}
+ */
+export function treeInstallScripts(tree) {
+  const found = [];
+  const visit = (dir) => {
+    let manifest;
+    try { manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); } catch { return; }
+    const scripts = manifest.scripts ?? {};
+    if (INSTALL_SCRIPT_NAMES.some((k) => typeof scripts[k] === 'string') || manifest.gypfile === true || existsSync(join(dir, 'binding.gyp'))) found.push(typeof manifest.name === 'string' ? manifest.name : relative(tree, dir));
+    const nm = join(dir, 'node_modules');
+    for (const entry of existsSync(nm) ? readdirSync(nm) : []) {
+      if (entry.startsWith('.')) continue;
+      const paths = entry.startsWith('@') ? readdirSync(join(nm, entry)).map((c) => join(nm, entry, c)) : [join(nm, entry)];
+      for (const path of paths) if (lstatSync(path).isDirectory()) visit(path);
+    }
+  };
+  visit(tree);
+  return found.sort();
+}
+
+/**
+ * THE BURN — one layer of the image `neuralis rebuild` builds: the monorepo
+ * Dockerfile's `burned` stage and an npm install folder's generated Dockerfile
+ * run it the same way. `<ctxDir>/burn.json` carries what cannot run from its
+ * store folder: the record's registry rows in an image state as npm lines
+ * (`dependencies`, their integrity pins `pins` — resolved here through the
+ * `.npmrc` secret), the stored trees (`trees`: name → its `dir` under
+ * `treesDir`, the store root, with the approved `hashes`) and the rows left
+ * out by name (`skipped`, printed first). A stored tree is copied, its peer
+ * links dropped, its hash checked against the approval — its `node_modules`
+ * is the one the approval installed and hashed, so npm never installs into
+ * it — and, only when a package in it has an install script
+ * (`treeInstallScripts`), `npm rebuild` runs those in place with the tree's own
+ * `.npmrc` held aside (no file the package ships steers npm); a tree with none
+ * is burned as copied, no npm at all. Install scripts RUN (a native dependency
+ * builds here), the layout is npm's nested one (the runtime install's), peers are never
+ * installed, and a second copy of an image `@neuralis/*` package is refused,
+ * so the parent walk `_operator/…/node_modules` → `node_modules` reaches the
+ * image's ONE kernel. Each package is linked at `<hostRoot>/node_modules/<name>`
+ * and its line added to the host manifest discovery reads; the proof the image
+ * itself is untouched: every `@neuralis/*` manifest byte-equal before and
+ * after. Floors, before npm touches a network: EVERY scope the private-scope
+ * record holds needs its `.npmrc` route, and the release-age floor holds for
+ * every scope but the privately routed ones. A registry package whose
+ * installed integrity differs from its record pin, or a tree whose bytes
+ * differ from its approval, is refused. What went in is written to
+ * `<hostRoot>/_runtime/build/burned.json` (name, version, integrity,
+ * contentHash, `fromTree`). Throws, naming every problem; the build fails with
+ * no half image.
+ *
+ * The image build hands every input in as a read-only BIND mount, never a COPY,
+ * so no layer carries `burn.json`, the trees' originals or the record; npm's
+ * own locks under `_operator` (resolved addresses) are deleted once read.
+ *
+ * @param {string} ctxDir  `burn.json`
  * @param {string} hostRoot
  * @param {string} npmrcPath
  * @param {(cmd: string, args: string[], opts: { cwd: string; encoding: 'utf8' }) => { status: number | null; stdout?: string; stderr?: string }} [exec]
+ * @param {{ trees?: string; buildlock?: string }} [dirs]  the store root and the private-scope record (default: under `ctxDir`)
  */
-export function operatorInstall(ctxDir, hostRoot, npmrcPath, exec = spawnSync) {
-  const deps = readJson(join(ctxDir, 'operator.json')).dependencies ?? {};
-  const names = Object.keys(deps).sort();
+export function operatorInstall(ctxDir, hostRoot, npmrcPath, exec = spawnSync, dirs = {}) {
+  const treesDir = dirs.trees ?? join(ctxDir, 'trees');
+  const buildlockDir = dirs.buildlock ?? join(ctxDir, 'buildlock');
+  const burn = readJson(join(ctxDir, BURN_FILE));
+  const deps = burn.dependencies ?? {};
+  const pins = burn.pins ?? {};
+  const trees = burn.trees ?? {};
+  const hashes = burn.hashes ?? {};
+  const names = [...new Set([...Object.keys(deps), ...Object.keys(trees)])].sort();
+  for (const s of burn.skipped ?? []) console.log(`[burn] ${s.name}: not burned — ${s.reason}`);
+  const report = join(hostRoot, '_runtime', 'build', BURNED_FILE);
+  if (names.length === 0) {
+    writeJson(report, { burned: [] });
+    console.log('[burn] the record pins no package to burn — the image is the release as it is');
+    return;
+  }
   const npmrcText = npmrcPath && existsSync(npmrcPath) ? readFileSync(npmrcPath, 'utf8') : '';
   const routed = privateScopes(npmrcText);
-  const record = readPrivateScopeRecord(join(ctxDir, 'buildlock'));
+  const record = readPrivateScopeRecord(buildlockDir);
   const problems = [];
   for (const [scope, entry] of record) {
     if (!routed.includes(scope)) {
-      problems.push(`${describeUnroutedScope({ scope, origins: entry.origins, packages: ['any of its packages'] })} — or, if ${scope} is public now, delete its entry from <NEURALIS_HOME>/build/${PRIVATE_SCOPES_FILE}`);
+      problems.push(`${describeUnroutedScope({ scope, origins: entry.origins, packages: ['any of its packages'] })} — or, if ${scope} is public now, delete its entry from ${RECORD_AT}`);
     }
   }
   for (const name of names) {
-    if (existsSync(join(hostRoot, 'node_modules', name))) problems.push(`${name} is part of the release image — an operator package never replaces one (npx neuralis pkg remove ${name})`);
+    if (existsSync(join(hostRoot, 'node_modules', name))) problems.push(`${name} is part of the release image — a package of the record never replaces one (neuralis package remove ${name})`);
+    const line = deps[name];
+    if (line !== undefined && isLocalSourceSpec(line)) problems.push(`${name}: ${line} — the burn installs a registry version or a stored tree, nothing else`);
+    if (trees[name] !== undefined && (!/^[A-Za-z0-9@._+/-]+$/.test(trees[name]) || trees[name].split('/').includes('..') || !existsSync(join(treesDir, trees[name], 'package.json')))) problems.push(`${name}: packages/cache/${trees[name]} is not in the build context`);
   }
-  if (problems.length > 0) throw new Error(`the operator packages cannot be installed:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+  if (problems.length > 0) throw new Error(`the packages cannot be burned:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
 
-  const npmFlags = ['--no-audit', '--no-fund', '--legacy-peer-deps', `--min-release-age=${OPERATOR_RELEASE_AGE_DAYS}`, ...routed.map((s) => `--min-release-age-exclude=${s}/*`)];
+  const npmFlags = ['--no-audit', '--no-fund', '--legacy-peer-deps', '--install-strategy=nested', `--min-release-age=${OPERATOR_RELEASE_AGE_DAYS}`, ...routed.map((s) => `--min-release-age-exclude=${s}/*`)];
   const npm = (args, cwd, what) => {
     const res = exec('npm', [...args, ...npmFlags], { cwd, encoding: 'utf8' });
     const log = `${res.stdout ?? ''}${res.stderr ?? ''}`;
@@ -1105,60 +707,61 @@ export function operatorInstall(ctxDir, hostRoot, npmrcPath, exec = spawnSync) {
   };
 
   const before = neuralisManifestDigests(hostRoot);
-  const work = join(ctxDir, 'work');
-  const install = { ...deps };
-  const kernelRoot = join(hostRoot, 'node_modules', '@neuralis', 'package-system');
-  listLocalSources({ dependencies: deps }).forEach((source, slot) => {
-    const from = join(ctxDir, 'slots', String(slot));
-    const dirName = localSourceDirName(source.name);
-    if (source.kind === 'tgz') {
-      install[source.name] = `file:${join(from, basename(source.path))}`;
-      return;
-    }
-    // A folder builds as the image build builds one: its own install (peers
-    // left to the image), its `build` and UI module, then packed — the packed
-    // copy is what installs, so its `files` whitelist applies.
-    const dir = join(work, LOCAL_DIR, dirName);
-    cpSync(from, dir, { recursive: true, verbatimSymlinks: true, filter: (src) => src === from || !isDropped(basename(src)) });
-    console.log(`[operator-image] building ${source.name}`);
-    npm(['install'], dir, `${source.name}: npm install`);
-    const own = readJson(join(dir, 'package.json'));
-    for (const peer of Object.keys(own.peerDependencies ?? {})) {
-      const image = join(hostRoot, 'node_modules', peer);
-      const local = join(dir, 'node_modules', peer);
-      if (existsSync(image) && !existsSync(local)) {
-        mkdirSync(dirname(local), { recursive: true });
-        symlinkSync(image, local);
-      }
-    }
-    buildPackage(kernelRoot, dir, (cmd, args, cwd) => {
-      const res = exec(cmd, args, { cwd, encoding: 'utf8' });
-      process.stdout.write(`${res.stdout ?? ''}${res.stderr ?? ''}`);
-      if (res.status !== 0) throw new Error(`${source.name}: \`${cmd} ${args.join(' ')}\` failed (exit ${res.status})`);
-    }, 'npm');
-    mkdirSync(join(work, LOCAL_TGZ_DIR), { recursive: true });
-    const packed = npm(['pack', '--silent', '--pack-destination', join(work, LOCAL_TGZ_DIR)], dir, `${source.name}: npm pack`).trim().split('\n').pop();
-    install[source.name] = `file:${join(work, LOCAL_TGZ_DIR, packed)}`;
-  });
-
   const root = join(hostRoot, OPERATOR_ROOT);
-  writeJson(join(root, 'package.json'), { name: 'neuralis-operator-packages', private: true, dependencies: install });
-  npm(['install', '--omit=dev'], root, `the operator packages (${names.join(', ')}): npm install`);
+  const registry = Object.keys(deps).sort();
+  writeJson(join(root, 'package.json'), { name: 'neuralis-operator-packages', private: true, dependencies: deps });
+  if (registry.length > 0) npm(['install', '--omit=dev'], root, `the burn (${registry.join(', ')}): npm install`);
+  const treeRoot = join(root, 'trees');
+  for (const name of Object.keys(trees).sort()) {
+    const tree = join(treeRoot, name);
+    cpSync(join(treesDir, trees[name]), tree, { recursive: true, verbatimSymlinks: true });
+    const peers = Object.keys(readJson(join(tree, 'package.json')).peerDependencies ?? {});
+    for (const peer of peers) if (lstatSync(join(tree, 'node_modules', peer), { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(join(tree, 'node_modules', peer));
+    // The folders those links alone filled go too (the approval's hash leaves them out with the links).
+    for (const dir of [...new Set(peers.filter((p) => p.startsWith('@')).map((p) => join(tree, 'node_modules', p.split('/')[0]))), join(tree, 'node_modules')]) {
+      if (existsSync(dir) && readdirSync(dir).length === 0) rmSync(dir, { recursive: true });
+    }
+    if (treeContentHash(tree) !== hashes[name]) throw new Error(`the packages cannot be burned:\n  - ${name}: packages/cache/${trees[name]} is not the approved tree — reinstall it while the host runs (neuralis package update ${name}), then rebuild`);
+    const scripted = treeInstallScripts(tree);
+    if (scripted.length === 0) continue;
+    // npm reads a project `.npmrc` from its cwd: the package's own is held outside the tree while npm runs, then put back.
+    const own = join(tree, '.npmrc');
+    const held = join(root, 'held', name.replace('/', '+'));
+    const holds = existsSync(own);
+    if (holds) { mkdirSync(dirname(held), { recursive: true }); renameSync(own, held); }
+    try {
+      npm(['rebuild'], tree, `the burn of ${name}: npm rebuild (the install scripts of ${scripted.join(', ')})`);
+    } finally {
+      if (holds) renameSync(held, own);
+    }
+  }
+  rmSync(join(root, 'held'), { recursive: true, force: true });
 
   for (const name of before.keys()) {
-    if (existsSync(join(root, 'node_modules', name))) problems.push(`a second copy of ${name} under ${OPERATOR_ROOT}/node_modules — an operator package's dependency pulled it in; the image's copy must serve it (one module instance per package)`);
+    if (existsSync(join(root, 'node_modules', name))) problems.push(`a second copy of ${name} under ${OPERATOR_ROOT}/node_modules — a package's dependency pulled it in; the image's copy must serve it (one module instance per package)`);
+    for (const tree of Object.keys(trees)) if (existsSync(join(treeRoot, tree, 'node_modules', name)) && !lstatSync(join(treeRoot, tree, 'node_modules', name)).isSymbolicLink()) problems.push(`a second copy of ${name} under ${OPERATOR_ROOT}/trees/${tree}/node_modules — the image's copy must serve it (one module instance per package)`);
   }
+  const lock = existsSync(join(root, 'package-lock.json')) ? readJson(join(root, 'package-lock.json')).packages ?? {} : {};
+  const burned = [];
   let manifest = readFileSync(join(hostRoot, 'package.json'), 'utf8');
   for (const name of names) {
-    const installed = join(root, 'node_modules', name);
+    const fromTree = trees[name] !== undefined;
+    const installed = fromTree ? join(treeRoot, name) : join(root, 'node_modules', name);
     if (!existsSync(join(installed, 'package.json'))) {
       problems.push(`${name} is not in ${OPERATOR_ROOT}/node_modules after the install`);
       continue;
     }
+    const integrity = fromTree ? undefined : lock[`node_modules/${name}`]?.integrity;
+    if (!fromTree && pins[name] !== undefined && integrity !== pins[name]) {
+      problems.push(`${name}: the image installed ${integrity ?? 'bytes with no integrity'}, the record pins ${pins[name]} — reinstall it while the host runs (neuralis package update ${name}), then rebuild`);
+      continue;
+    }
+    const version = readJson(join(installed, 'package.json')).version ?? deps[name];
     const target = join(hostRoot, 'node_modules', name);
     mkdirSync(dirname(target), { recursive: true });
     symlinkSync(relative(dirname(target), installed), target);
-    manifest = insertDependencyLine(manifest, name, readJson(join(installed, 'package.json')).version ?? deps[name]);
+    manifest = insertDependencyLine(manifest, name, version);
+    burned.push({ name, version, ...(typeof integrity === 'string' ? { integrity } : {}), contentHash: fromTree ? hashes[name] : treeContentHash(installed), ...(fromTree ? { fromTree: true } : {}) });
   }
   JSON.parse(manifest);
   writeFileSync(join(hostRoot, 'package.json'), manifest);
@@ -1166,9 +769,10 @@ export function operatorInstall(ctxDir, hostRoot, npmrcPath, exec = spawnSync) {
   for (const [name, digest] of before) {
     if (after.get(name) !== digest) problems.push(`${name}/package.json changed — the image's own packages must stay byte-equal`);
   }
-  if (problems.length > 0) throw new Error(`the operator packages cannot be installed:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
-  rmSync(work, { recursive: true, force: true });
-  console.log(`[operator-image] ${names.length} operator package(s) over the release image: ${names.join(', ')}`);
+  if (problems.length > 0) throw new Error(`the packages cannot be burned:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+  for (const left of ['package-lock.json', join('node_modules', '.package-lock.json')]) rmSync(join(root, left), { recursive: true, force: true });
+  writeJson(report, { burned });
+  console.log(`[burn] ${names.length} package(s) of the record burned into the image: ${names.join(', ')}`);
 }
 
 /**
@@ -1229,7 +833,7 @@ async function uiCompat(deployRoot, kernelRoot, outFile) {
 /**
  * Where each host dependency comes from, read off the host importer of the
  * build's resolved lock: `member` = a workspace package (`link:`), `local` = a
- * local folder or tarball this build staged (`file:` — the local-source rule),
+ * `file:` line (a local folder or tarball — the build refuses one before it starts),
  * `registry` = anything else.
  *
  * @returns {Map<string, 'member' | 'local' | 'registry'>}
@@ -1246,6 +850,19 @@ export function hostDependencyLanes(hostManifest, lockText, importer = 'neuralis
     );
   }
   return lanes;
+}
+
+/**
+ * The lanes of a built image that carries no lock (the burn's layer): a package
+ * the burn installed (`burn.json` `dependencies`) is `registry` — refused and
+ * named when it fails, never failing the build — and every other one is the
+ * release's own `member`.
+ *
+ * @returns {Map<string, 'member' | 'registry'>}
+ */
+export function burnLanes(hostManifest, burn) {
+  const burned = new Set(Object.keys(burn?.dependencies ?? {}));
+  return new Map(Object.keys(hostManifest?.dependencies ?? {}).map((name) => [name, burned.has(name) ? 'registry' : 'member']));
 }
 
 /**
@@ -1317,11 +934,11 @@ export function decideSetConflicts(names, findConflicts, lanes, platformRoots) {
  * (`_runtime/build/validate.json`) and leaves every refused package out before
  * its own set-level checks.
  */
-async function validateInstalled(deployRoot, kernelRoot, hostManifestPath, lockPath, outFile) {
+async function validateInstalled(deployRoot, kernelRoot, hostManifestPath, lockPath, outFile, burnPath) {
   const hostManifest = readJson(hostManifestPath);
   const deps = hostManifest.dependencies ?? {};
   const nm = join(deployRoot, 'node_modules');
-  const lanes = hostDependencyLanes(hostManifest, readFileSync(lockPath, 'utf8'));
+  const lanes = lockPath === '-' ? burnLanes(hostManifest, burnPath ? readJson(burnPath) : {}) : hostDependencyLanes(hostManifest, readFileSync(lockPath, 'utf8'));
   const providerRoot = runtimeProviderRoot(hostManifest, (name) => join(nm, name));
   if (!providerRoot) {
     console.error('[validate] no dependency provides the runtime contract — nothing can judge the packages');
@@ -1422,28 +1039,25 @@ const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href =
 if (isMain) {
   const [command, ...args] = process.argv.slice(2);
   switch (command) {
-    case 'stage': stage(args[0], args[1], args[2]); break;
-    case 'verify-lock': verifyLock(args[0], args[1], args[2]); break;
-    case 'lock-base': lockBase(args[0], args[1], args[2]); break;
     case 'scope-routes': scopeRoutes(args[0], args[1], args[2], args[3]); break;
-    case 'export-lock': exportLock(args[0], args[1], args[2]); break;
     case 'build-package': buildPackage(args[0]); break;
     case 'ui-compat': await uiCompat(args[0], args[1], args[2]); break;
     case 'overrides': overrides(args[0], args[1]); break;
+    case 'build-tools': console.log(burnNeedsBuildTools(args[0]) ? 'yes' : 'no'); break;
     case 'operator-install':
       try {
-        operatorInstall(args[0], args[1], args[2]);
+        operatorInstall(args[0], args[1], args[2], spawnSync, { trees: args[3], buildlock: args[4] });
       } catch (err) {
-        console.error(`[operator-image] ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[burn] ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);
       }
       break;
-    case 'validate': await validateInstalled(args[0], args[1], args[2], args[3], args[4]); break;
+    case 'validate': await validateInstalled(args[0], args[1], args[2], args[3], args[4], args[5]); break;
     case 'release-age-excludes':
       if (args[0] && existsSync(args[0])) process.stdout.write(releaseAgeExcludeFlags(privateScopes(readFileSync(args[0], 'utf8'))).join(' '));
       break;
     default:
-      console.error(`usage: build-workspace.mjs <stage|scope-routes|verify-lock|lock-base|export-lock|build-package|ui-compat|validate|overrides|release-age-excludes|operator-install> …`);
+      console.error(`usage: build-workspace.mjs <scope-routes|build-package|ui-compat|validate|overrides|release-age-excludes|operator-install> …`);
       process.exit(2);
   }
 }

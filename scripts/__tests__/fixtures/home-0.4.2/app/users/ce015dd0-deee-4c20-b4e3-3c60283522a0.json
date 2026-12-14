@@ -1,0 +1,12 @@
+{
+  "id": "ce015dd0-deee-4c20-b4e3-3c60283522a0",
+  "email": "member-u01@test.com",
+  "name": "member-u01",
+  "passwordHash": "fixture-not-a-hash",
+  "status": "active",
+  "mustChangePassword": false,
+  "invitedBy": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "createdAt": "2026-12-09T19:37:44.492Z",
+  "updatedAt": "2026-12-09T19:37:45.009Z",
+  "lastLoginAt": "2026-12-09T19:37:45.009Z"
+}

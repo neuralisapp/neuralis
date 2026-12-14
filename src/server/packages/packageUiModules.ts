@@ -34,6 +34,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import type {
+  CodeReachResolver,
   PackageDefinition,
   PackageUiAttachments,
   UiModuleDescriptor,
@@ -53,7 +54,7 @@ import {
   type OffThreadUnionSheet,
   type UnionSheetSource,
 } from '@neuralis/package-system/runtime/ui-sheet';
-import { BUILTIN_PACKAGE_IDS, HOST_ROOT, resolveBuiltinRoot } from '../host/builtinSlots';
+import { BUILTIN_PACKAGE_IDS, HOST_ROOT, codeReachOf, resolveBuiltinRoot } from '../host/builtinSlots';
 import { getLogger } from '../logging/setup';
 import { getCommunityPackageRegistry } from './runtime';
 
@@ -115,6 +116,15 @@ export type UiAttachmentDeps = {
 /** Whether `definition` may use the module lane: host-assigned native AND a deps builtin. */
 export function isNativeBuiltin(definition: PackageDefinition | undefined): definition is PackageDefinition {
   return Boolean(definition && definition.access?.trust === 'native' && BUILTIN_PACKAGE_IDS.has(definition.id));
+}
+
+/**
+ * Whether a module's package reaches `userId` in ANY of `projectIds` — the
+ * asset GET names a hash, never a project, so it is served to a caller one of
+ * whose projects the package's rows reach (`codeReachOf`, never `hidden`).
+ */
+export function moduleReachesAnyProject(packageId: string, userId: string, projectIds: readonly string[], reachOf: CodeReachResolver = codeReachOf): boolean {
+  return projectIds.some((projectId) => reachOf(packageId, { projectId, userId }) !== 'hidden');
 }
 
 async function listServedFiles(dir: string): Promise<string[]> {

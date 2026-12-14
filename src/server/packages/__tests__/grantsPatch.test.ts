@@ -19,7 +19,7 @@
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_ROLE_PRIORITY } from '@neuralis/package-system/access';
 import { canReceivePackageGrant } from '../../projects/access';
-import { applyGrantsPatch, revokeGrantsPatch } from '../reconcileBuiltinGrantChanges';
+import { applyGrantsPatch, nonBuiltinGrantRefusal, revokeGrantsPatch } from '../reconcileBuiltinGrantChanges';
 import type { ProjectRecord, RoleDefinition } from '../../store/projectTypes';
 
 function role(over: Partial<RoleDefinition> = {}): RoleDefinition {
@@ -62,6 +62,9 @@ function merge(p: ProjectRecord, patch: ReturnType<typeof revokeGrantsPatch>): P
 }
 
 const THREE = { 'pkg-a': '1.0.0', 'pkg-b': '1.0.0', 'pkg-c': '1.0.0' };
+
+/** A project package's id floor over an empty native set — only the `platform.*` arm can refuse. */
+const NO_NATIVE = nonBuiltinGrantRefusal(new Set());
 
 describe('revokeGrantsPatch — the sequencing pin', () => {
   it('three revocations applied IN SEQUENCE drain every marker', async () => {
@@ -127,14 +130,14 @@ describe('applyGrantsPatch — merge-once and the reinstall path', () => {
 
   it('records the provenance marker even when no feature was added', () => {
     const p = project({ roles: { ...project().roles, member: role({ grantedFeatures: ['pkg.read'] }) } });
-    const patch = applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant);
+    const patch = applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant, NO_NATIVE).patch;
     expect(patch?.roles).toBeUndefined();
     expect(patch?.appliedPackageGrants).toEqual({ 'pkg-a': '1.0.0' });
   });
 
   it('merge-once: the SAME version answers null (an admin revoke is preserved)', () => {
     const p = project({ appliedPackageGrants: { 'pkg-a': '1.0.0' } });
-    expect(applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant)).toBeNull();
+    expect(applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant, NO_NATIVE).patch).toBeNull();
   });
 
   it('a REINSTALL after a revoke re-applies the grants — the marker skip no longer bites', () => {
@@ -149,7 +152,7 @@ describe('applyGrantsPatch — merge-once and the reinstall path', () => {
     expect(p.roles.member.grantedFeatures).toEqual([]);
     expect(p.appliedPackageGrants).toEqual({ 'pkg-b': '1.0.0' });
 
-    const reinstall = applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant);
+    const reinstall = applyGrantsPatch(p, 'pkg-a', '1.0.0', grants, provided, canReceivePackageGrant, NO_NATIVE).patch;
     expect(reinstall).not.toBeNull();
     expect(reinstall?.roles?.member.grantedFeatures).toEqual(['pkg.read']);
     expect(reinstall?.appliedPackageGrants).toEqual({ 'pkg-a': '1.0.0', 'pkg-b': '1.0.0' });
@@ -164,7 +167,8 @@ describe('applyGrantsPatch — merge-once and the reinstall path', () => {
       { admin: ['pkg.read'], owner: ['pkg.read'], member: ['pkg.read'] },
       provided,
       canReceivePackageGrant,
-    );
+      NO_NATIVE,
+    ).patch;
     expect(patch?.roles?.admin.grantedFeatures).toEqual([]);
     expect(patch?.roles?.owner.grantedFeatures).toEqual(['*']);
     expect(patch?.roles?.member.grantedFeatures).toEqual(['pkg.read']);
@@ -178,15 +182,62 @@ describe('applyGrantsPatch — merge-once and the reinstall path', () => {
       { member: ['*', 'not.provided', 'pkg.read'] },
       provided,
       canReceivePackageGrant,
-    );
+      NO_NATIVE,
+    ).patch;
     expect(patch?.roles?.member.grantedFeatures).toEqual(['pkg.read']);
+  });
+});
+
+describe('applyGrantsPatch — a project package grants only ids it alone owns', () => {
+  const id = 'packages://drop?project=p1&scope=project';
+  const manager = role({ priority: BUILTIN_ROLE_PRIORITY.manager });
+  const withManager = () => project({ roles: { ...project().roles, manager } });
+  const refuse = nonBuiltinGrantRefusal(new Set(['server.unconfined', 'files.read']));
+
+  it('a native id is refused and reported per role; the package\'s OWN id is granted', () => {
+    const { patch, refused } = applyGrantsPatch(
+      withManager(), id, '1', { manager: ['server.unconfined', 'x.use'], member: ['files.read', 'x.use'] },
+      new Set(['server.unconfined', 'files.read', 'x.use']), canReceivePackageGrant, refuse,
+    );
+    expect(patch?.roles?.manager.grantedFeatures).toEqual(['x.use']);
+    expect(patch?.roles?.member.grantedFeatures).toEqual(['x.use']);
+    expect(refused).toEqual({ manager: ['server.unconfined'], member: ['files.read'] });
+    expect(patch?.packageGrantFeatures?.[id]).toEqual({ manager: ['x.use'], member: ['x.use'] });
+    expect(patch?.appliedPackageGrants?.[id]).toBe('1');
+  });
+
+  it('a `platform.*` id is refused although NO native package declares it', () => {
+    const { patch, refused } = applyGrantsPatch(
+      withManager(), id, '1', { manager: ['platform.projects', 'x.use'] },
+      new Set(['platform.projects', 'x.use']), canReceivePackageGrant, NO_NATIVE,
+    );
+    expect(patch?.roles?.manager.grantedFeatures).toEqual(['x.use']);
+    expect(refused).toEqual({ manager: ['platform.projects'] });
+  });
+
+  it('the merge-once guard answers before the refusal: an applied version reports nothing', () => {
+    const p = project({ roles: { ...project().roles, manager }, appliedPackageGrants: { [id]: '1' } });
+    expect(applyGrantsPatch(p, id, '1', { manager: ['server.unconfined'] }, new Set(['server.unconfined']), canReceivePackageGrant, refuse)).toEqual({ patch: null, refused: {} });
+  });
+
+  it('a grant an EARLIER version already wrote is not revoked here, and its provenance claim stays recorded', () => {
+    // Offline territory (Golden Rule 7): the new version writes no new grant and never strips the old one.
+    const p = project({
+      roles: { ...project().roles, manager: role({ priority: BUILTIN_ROLE_PRIORITY.manager, grantedFeatures: ['server.unconfined'] }) },
+      appliedPackageGrants: { [id]: '1' },
+      packageGrantFeatures: { [id]: { manager: ['server.unconfined'] } },
+    });
+    const { patch, refused } = applyGrantsPatch(p, id, '2', { manager: ['server.unconfined'] }, new Set(['server.unconfined']), canReceivePackageGrant, refuse);
+    expect(patch?.roles).toBeUndefined();
+    expect(patch?.packageGrantFeatures?.[id]).toEqual({ manager: ['server.unconfined'] });
+    expect(refused).toEqual({ manager: ['server.unconfined'] });
   });
 });
 
  it('instance removal revokes only automatically added provenance, preserving manual and sibling-backed features', () => {
    const id = 'packages://one?project=p&scope=project';
    const p = project({ roles: { member: role({ grantedFeatures: ['manual'] }) } });
-   const apply = applyGrantsPatch(p, id, '1', { member: ['manual', 'automatic', 'shared'] }, new Set(['manual', 'automatic', 'shared']), () => true);
+   const apply = applyGrantsPatch(p, id, '1', { member: ['manual', 'automatic', 'shared'] }, new Set(['manual', 'automatic', 'shared']), () => true, NO_NATIVE).patch;
    const current = merge(p, apply);
    expect(current.packageGrantFeatures?.[id]?.member).toEqual(['automatic', 'shared']);
    const patch = revokeGrantsPatch(current, id, new Set(['manual', 'automatic']));
@@ -198,8 +249,8 @@ describe('applyGrantsPatch — merge-once and the reinstall path', () => {
    const a = 'packages://a?project=p&scope=project';
    const b = 'packages://b?project=p&scope=project';
    const base = project({ roles: { member: role({ grantedFeatures: ['manual'] }) } });
-   const first = merge(base, applyGrantsPatch(base, a, '1', { member: ['manual', 'shared'] }, new Set(['manual', 'shared']), () => true));
-   const both = merge(first, applyGrantsPatch(first, b, '1', { member: ['manual', 'shared'] }, new Set(['manual', 'shared']), () => true));
+   const first = merge(base, applyGrantsPatch(base, a, '1', { member: ['manual', 'shared'] }, new Set(['manual', 'shared']), () => true, NO_NATIVE).patch);
+   const both = merge(first, applyGrantsPatch(first, b, '1', { member: ['manual', 'shared'] }, new Set(['manual', 'shared']), () => true, NO_NATIVE).patch);
    expect(both.packageGrantFeatures?.[b]?.member).toEqual(['shared']);
    const withoutA = merge(both, revokeGrantsPatch(both, a, new Set(['shared'])));
    expect(withoutA.roles.member.grantedFeatures).toEqual(['manual', 'shared']);

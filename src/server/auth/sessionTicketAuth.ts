@@ -41,7 +41,7 @@ export type SessionTicketRejectCode = SessionTicketVerifyErrorCode | 'core_not_r
  * is the active skill id for audit enrichment, kept separate from identity.
  */
 export type SessionTicketResolveResult =
-  | { kind: 'match'; session: SessionContext; skillId?: string }
+  | { kind: 'match'; session: SessionContext; skillId?: string; shellId?: string }
   | { kind: 'reject'; code: SessionTicketRejectCode; message: string }
   | null;
 
@@ -89,5 +89,6 @@ export async function tryResolveSessionTicket(
     kind: 'match',
     session: result.session,
     ...(result.skillId ? { skillId: result.skillId } : {}),
+    ...(result.shellId ? { shellId: result.shellId } : {}),
   };
 }

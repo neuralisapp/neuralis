@@ -4,11 +4,9 @@ import { useContext, useEffect, useRef, useState, type KeyboardEvent } from 'rea
 import { createPortal } from 'react-dom';
 import { ChevronRight, Inbox } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { useWorkspaceStore } from '../store/workspaceStore';
-import { getWidgetDefinition } from '../widgets/registry';
 import {
   loadDockNotifications,
-  navInitialState,
+  openNotificationRow,
   requestInboxOpen,
   type NotificationRow,
 } from '../notifications/notificationsClient';
@@ -35,31 +33,6 @@ export function relativeTime(iso: string, now: number = Date.now()): string {
   const days = Math.round(hours / 24);
   if (days < 7) return `${days}d`;
   return new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
-/**
- * Open what a row points at: its `nav` names a widget and an initial state the
- * host passes through uninterpreted (`openWidget`, which merges into an open
- * singleton) — but only a widget of the row's OWN package; a row whose nav
- * names another package's widget opens nothing. Opens beside the selected
- * agent, or the project's first. Returns whether something opened.
- */
-export function openNotificationRow(row: Pick<NotificationRow, 'packageId' | 'nav'>): boolean {
-  const nav = row.nav;
-  if (!nav) return false;
-  const definition = getWidgetDefinition(nav.widgetType);
-  if (!definition || definition.packageId !== row.packageId) return false;
-  const store = useWorkspaceStore.getState();
-  const agentId = store.session.agentId ?? store.agents.ids[0] ?? null;
-  if (!agentId) return false;
-  if (agentId !== store.session.agentId) store.selectAgent(agentId);
-  store.openWidget({
-    agentId,
-    type: nav.widgetType,
-    title: definition.title,
-    initialState: navInitialState(nav),
-  });
-  return true;
 }
 
 /** Where the popover sits: beside the dock item, opening away from the dock's edge. */

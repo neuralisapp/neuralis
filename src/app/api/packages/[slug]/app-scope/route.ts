@@ -53,13 +53,13 @@ import {
 import { getSessionUser } from '@/server/auth/session';
 import { resolveVerifiedAgentScope } from '@/server/auth/resolveVerifiedAgentScope';
 import {
+  callerPackageRoot,
   resolveVisiblePackageDockImage,
   resolveVisiblePackageSurface,
 } from '@/server/packages/packageVisibility';
 import { getPackageAssetScopeAuthority } from '@/server/packages/PackageAssetScopeAuthority';
 import { resolveCurrentScopeDeclaration } from '@/server/packages/packageAppAssetGet';
 import { ensureProjectPackagesLoaded } from '@/server/packages/projectPackages';
-import { getPackageRuntimeManager } from '@/server/packages/PackageRuntimeManager';
 
 export const dynamic = 'force-dynamic';
 
@@ -157,9 +157,9 @@ export async function POST(req: NextRequest, { params }: Params): Promise<Respon
 
   // Authored names may identify multiple installations. The root comes from the
   // exact canonically visible instance — the loader holds the root the
-  // scanner stamped, so a widget open costs no rescan — never from a caller path.
-  const runtime = getPackageRuntimeManager();
-  const packageRoot = runtime.getLoader().getStatus(surface.packageId)?.packageRoot;
+  // scanner stamped (a hosted name's, the caller's own level's tree), so a
+  // widget open costs no rescan — never from a caller path.
+  const packageRoot = callerPackageRoot(surface.packageId, session);
   if (!packageRoot) return notVisible();
 
   const appRoot = resolve(packageRoot, 'app');
@@ -202,8 +202,7 @@ async function mintIcon(session: SessionContext, slug: string, dockId: string): 
 
   // The root comes from the exact canonically visible instance, as for
   // a document — never from a caller path.
-  const runtime = getPackageRuntimeManager();
-  const packageRoot = runtime.getLoader().getStatus(image.packageId)?.packageRoot;
+  const packageRoot = callerPackageRoot(image.packageId, session);
   if (!packageRoot) return notVisible();
   const sharedRoot = resolve(packageRoot, SHARED_ASSET_DIR);
   const file = resolve(sharedRoot, image.sharedRel);

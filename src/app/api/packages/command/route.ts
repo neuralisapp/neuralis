@@ -9,10 +9,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { PackageCommandRouter } from '@neuralis/package-system';
 import { requireSession } from '@/server/auth/session';
-import { handleDefaultCommunityPackageCommand } from '@/server/packages/dispatch';
+import { handleDefaultCommunityPackageCommand, unheldPackageCommand } from '@/server/packages/dispatch';
 import { ensureCommunityRuntime, getCommunityPackageRegistry } from '@/server/packages/runtime';
 import { ensureProjectPackagesLoaded } from '@/server/packages/projectPackages';
 import { canManagePackages, resolveProjectAccess } from '@/server/projects/access';
+import { isPackageAddressable } from '@/server/packages/packageVisibility';
 import { rolePriority, rolePrioritiesOf } from '@neuralis/package-system/access';
 
 let _commandRouter: PackageCommandRouter | null = null;
@@ -58,6 +59,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         { error: 'packageId and operation are required' },
         { status: 400 },
       );
+    }
+
+    // A package this caller cannot see answers exactly like one the registry does not hold.
+    const definition = getCommunityPackageRegistry().getPackage(packageId);
+    if (definition && !(await isPackageAddressable(definition, projectId, access))) {
+      return NextResponse.json({ error: unheldPackageCommand(packageId, operation).error }, { status: 404 });
     }
 
     const result = await getCommunityCommandRouter().dispatch({

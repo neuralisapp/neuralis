@@ -14,8 +14,8 @@
  *
  * The rules pinned: a rescan syncs EVERY scanner (a source package survives);
  * a sync reloads a package only when its input changed — the scanner record's
- * definition after trust overrides plus the WASM artifact stamp — never because
- * the loader's own stored copy differs; syncs and project reloads run one at a
+ * definition after trust overrides — never because the loader's own stored
+ * copy differs, and never because `dist/` was rewritten; syncs and project reloads run one at a
  * time per project; a record-less reload costs exactly one reload at the next
  * sync; only a PROJECT-scope package grants its default roles.
  */
@@ -34,12 +34,17 @@ const h = vi.hoisted(() => ({
   core: null as unknown,
   onLog: null as null | ((msg: string, meta?: Record<string, unknown>) => void),
   /** The source-roots provider's change subscribers, its listing calls, and a gate that holds a listing. */
-  listeners: new Set<(projectId: string) => void>(),
+  listeners: new Set<(projectId: string, touched?: { source: string; folder: number }) => void>(),
   listCalls: [] as string[],
   gate: null as Promise<void> | null,
   /** More source rows per project (a `packages` row, a switched-off source), and projects whose listing throws. */
   extraRows: new Map<string, Array<Record<string, unknown>>>(),
+  /** Projects listed WITHOUT the default `packages` source row (a 0.4.2 home before its upgrade step). */
+  noDropRow: new Set<string>(),
   failing: new Set<string>(),
+  /** The native feature set `getNativeFeatures()` answers, and the audit rows written. */
+  nativeFeatures: [] as string[],
+  audits: [] as Array<Record<string, unknown>>,
 }));
 
 function mkLogger(prefix: string): Record<string, unknown> {
@@ -56,6 +61,8 @@ vi.mock('../../host/bootstrap', () => ({
   getRuntime: async () => h.core,
   BUILTIN_PACKAGE_IDS: new Set<string>(),
 }));
+vi.mock('../../host/builtinFeatures', () => ({ getNativeFeatures: () => [...h.nativeFeatures] }));
+vi.mock('../../store/AuditStore', () => ({ writeAuditLog: async (entry: Record<string, unknown>) => { h.audits.push(entry); } }));
 vi.mock('../../config/env', () => ({ getEnv: () => ({ projectsRoot: h.projectsRoot }) }));
 vi.mock('../../logging/setup', () => ({ getLogger: () => mkLogger('[host] ') }));
 vi.mock('../../store/ProjectStore', () => ({
@@ -71,7 +78,10 @@ vi.mock('../../store/ProjectStore', () => ({
       id,
       patch: producer({
         id,
-        roles: { member: { agents: 'own', canInvite: false, canManageRoles: false, grantedFeatures: [], priority: 30 } },
+        roles: {
+          manager: { agents: 'own', canInvite: false, canManageRoles: false, grantedFeatures: [], priority: 10 },
+          member: { agents: 'own', canInvite: false, canManageRoles: false, grantedFeatures: [], priority: 30 },
+        },
       }),
     });
   },
@@ -172,11 +182,10 @@ const HELLO_PING = {
   },
 };
 
-/** Mirrors `~/projects/testpackages/hello-r2` (wasm runtime, one tool schema). */
+/** A declarative fixture package with one tool schema. */
 async function writePkg(
   dir: string,
   id: string,
-  runtime: 'wasm' | 'node',
   extra: Record<string, unknown> = {},
 ): Promise<void> {
   await fs.mkdir(path.join(dir, 'tools'), { recursive: true });
@@ -191,9 +200,6 @@ async function writePkg(
         name: id,
         version: '0.1.0',
         description: 'sync fixture',
-        ...(runtime === 'wasm'
-          ? { runtime: { type: 'wasm', hosted: { tools: 'all', prompts: 'none', resources: 'none' } } }
-          : {}),
         ...extra,
       },
     }),
@@ -237,15 +243,22 @@ beforeAll(async () => {
             const src = h.sources.get(pid);
             if (h.gate) await h.gate;
             if (h.failing.has(pid)) throw new Error('source configs unreadable');
+            const extra = h.extraRows.get(pid) ?? [];
+            // Every project's `packages` source stores `_packages/` as its one folder (an extra row replaces it).
+            const dropRow = {
+              slug: 'packages', uriRoot: 'packages://', containerRoot: path.join(h.projectsRoot, pid, '_packages'),
+              scope: { kind: 'project' }, packageFolders: [''], enabled: true, kind: 'folder',
+            };
             return [
+              ...(h.noDropRow.has(pid) || extra.some((row) => row.slug === 'packages') ? [] : [dropRow]),
               ...(src ? [{
                 slug: 'testpackages', uriRoot: 'testpackages://', containerRoot: src.dir,
                 scope: src.scope, packageFolders: [''], enabled: true, kind: 'folder',
               }] : []),
-              ...(h.extraRows.get(pid) ?? []),
+              ...extra,
             ];
           },
-          subscribePackageSourceRoots: (listener: (projectId: string) => void) => {
+          subscribePackageSourceRoots: (listener: (projectId: string, touched?: { source: string; folder: number }) => void) => {
             h.listeners.add(listener);
             return () => { h.listeners.delete(listener); };
           },
@@ -283,8 +296,8 @@ describe('a rescan syncs EVERY scanner of the project', () => {
     const pid = 'rs-all';
     const src = path.join(tmp, 'mounts', 'testpackages-rs-all');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
-    await writePkg(path.join(src, 'hello-r2'), 'hello-r2', 'wasm');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
+    await writePkg(path.join(src, 'hello-r2'), 'hello-r2');
     await ensureProjectPackagesLoaded(pid);
     const helloId = projectId(src, pid);
     expect(loader.isLoaded(helloId)).toBe(true);
@@ -300,8 +313,8 @@ describe('a directory name no instance URI can carry', () => {
   it('is skipped and named while its valid sibling loads in the same sync', async () => {
     const pid = 'bad-name';
     const drops = path.join(h.projectsRoot, pid, '_packages');
-    await writePkg(path.join(drops, 'good-a'), 'good-a', 'node');
-    await writePkg(path.join(drops, 'bad?name'), 'bad-name-pkg', 'node');
+    await writePkg(path.join(drops, 'good-a'), 'good-a');
+    await writePkg(path.join(drops, 'bad?name'), 'bad-name-pkg');
     await ensureProjectPackagesLoaded(pid);
     const good = packageInstanceIdFor('packages://good-a', pid);
     expect(loader.isLoaded(good)).toBe(true);
@@ -315,12 +328,31 @@ describe('a directory name no instance URI can carry', () => {
   });
 });
 
+describe('a package folder that does not resolve', () => {
+  it('is listed by the provider under the id it would load as, with a reason naming no path; its valid sibling loads', async () => {
+    const pid = 'refused-reason';
+    const drops = path.join(h.projectsRoot, pid, '_packages');
+    await writePkg(path.join(drops, 'good-a'), 'good-a');
+    await fs.mkdir(path.join(drops, 'broken'), { recursive: true });
+    await fs.writeFile(path.join(drops, 'broken', 'package.json'), JSON.stringify({ neuralis: { id: 'invalid://authored' } }));
+    await ensureProjectPackagesLoaded(pid);
+    const good = packageInstanceIdFor('packages://good-a', pid);
+    const broken = packageInstanceIdFor('packages://broken', pid);
+    expect(loader.isLoaded(good)).toBe(true);
+    expect(loader.isLoaded(broken)).toBe(false);
+    const refused = listAllActivatedPackages(pid).filter((row) => row.refused !== undefined);
+    expect(refused.map((row) => row.packageId)).toEqual([broken]);
+    expect(refused[0]!.refused!.length).toBeGreaterThan(0);
+    expect(refused[0]!.refused).not.toContain(h.projectsRoot);
+  });
+});
+
 describe('a sync reloads only what changed on disk', () => {
-  it('an unchanged rescan reloads nothing (declarative AND wasm)', async () => {
+  it('an unchanged rescan reloads nothing', async () => {
     const pid = 'unchanged';
     const drops = path.join(h.projectsRoot, pid, '_packages');
-    await writePkg(path.join(drops, 'decl-a'), 'decl-a', 'node');
-    await writePkg(path.join(drops, 'wasm-b'), 'wasm-b', 'wasm');
+    await writePkg(path.join(drops, 'decl-a'), 'decl-a');
+    await writePkg(path.join(drops, 'decl-b'), 'decl-b');
     await ensureProjectPackagesLoaded(pid);
     const reload = vi.spyOn(loader, 'reload');
     await rescanProjectPackages('u1', pid);
@@ -329,7 +361,7 @@ describe('a sync reloads only what changed on disk', () => {
 
   it('NO OSCILLATION: sync → fresh scanner records → sync reloads nothing', async () => {
     const pid = 'oscillate';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'osc-a'), 'osc-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'osc-a'), 'osc-a');
     await ensureProjectPackagesLoaded(pid);
     const scanner = getProjectPackageScanner(path.join(h.projectsRoot, pid));
     const reload = vi.spyOn(loader, 'reload');
@@ -345,7 +377,7 @@ describe('a sync reloads only what changed on disk', () => {
   it('a changed manifest reloads exactly once', async () => {
     const pid = 'changed';
     const pkgDir = path.join(h.projectsRoot, pid, '_packages', 'chg-a');
-    await writePkg(pkgDir, 'chg-a', 'node');
+    await writePkg(pkgDir, 'chg-a');
     await ensureProjectPackagesLoaded(pid);
     const id = projectId(path.join(h.projectsRoot, pid, '_packages'), pid);
     const reload = vi.spyOn(loader, 'reload');
@@ -356,29 +388,26 @@ describe('a sync reloads only what changed on disk', () => {
     expect(reloadsOf(reload, id)).toBe(1);
   });
 
-  it('WASM: a new artifact stamp under the same manifest reloads exactly once; the same stamp again reloads nothing', async () => {
-    const pid = 'wasm-stamp';
-    const pkgDir = path.join(h.projectsRoot, pid, '_packages', 'wasm-s');
-    await writePkg(pkgDir, 'wasm-s', 'wasm');
+  it('a rewritten `dist/` under the same manifest reloads nothing — no code below native is read from it', async () => {
+    const pid = 'dist-write';
+    const pkgDir = path.join(h.projectsRoot, pid, '_packages', 'dist-s');
+    await writePkg(pkgDir, 'dist-s');
     await ensureProjectPackagesLoaded(pid);
     const id = projectId(path.join(h.projectsRoot, pid, '_packages'), pid);
     const reload = vi.spyOn(loader, 'reload');
 
-    // A CLI `neuralis-build` in the drop rewrites `dist/` — no manifest byte moves.
     await fs.mkdir(path.join(pkgDir, 'dist'), { recursive: true });
     await fs.writeFile(path.join(pkgDir, 'dist', 'routes.json'), '[]');
     await rescanProjectPackages('u1', pid);
-    await settle(); // the watcher's own sync of the same write lands here too
-    expect(reloadsOf(reload, id)).toBe(1);
-
+    await settle();
     await rescanProjectPackages('u1', pid);
-    expect(reloadsOf(reload, id)).toBe(1);
+    expect(reloadsOf(reload, id)).toBe(0);
     expect(loader.getStatus(id)?.status).not.toBe('error');
   });
 
   it('a record-less reload (admin `package.reload`) costs exactly ONE reload at the next sync', async () => {
     const pid = 'recordless';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'rl-a'), 'rl-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'rl-a'), 'rl-a');
     await ensureProjectPackagesLoaded(pid);
     const id = projectId(path.join(h.projectsRoot, pid, '_packages'), pid);
     await getPackageRuntimeManager().reloadPackage(id);
@@ -390,7 +419,7 @@ describe('a sync reloads only what changed on disk', () => {
 
   it('the trust-escalation guard still refuses a reload that would raise trust', async () => {
     const pid = 'escalate';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'esc-a'), 'esc-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'esc-a'), 'esc-a');
     await ensureProjectPackagesLoaded(pid);
     const id = projectId(path.join(h.projectsRoot, pid, '_packages'), pid);
     h.trust.set(pid, { [id]: 'trusted' });
@@ -406,7 +435,7 @@ describe('syncs and project reloads run one at a time per project', () => {
     const pid = 'race-two';
     const src = path.join(tmp, 'mounts', 'testpackages-race-two');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(src, 'hello-r2'), 'hello-r2', 'wasm');
+    await writePkg(path.join(src, 'hello-r2'), 'hello-r2');
     await ensureProjectPackagesLoaded(pid);
     const scanner = getScannerForDir(src);
     const id = projectId(src, pid);
@@ -426,7 +455,7 @@ describe('syncs and project reloads run one at a time per project', () => {
     const pid = 'race-mid';
     const src = path.join(tmp, 'mounts', 'testpackages-race-mid');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(src, 'hello-r2'), 'hello-r2', 'node');
+    await writePkg(path.join(src, 'hello-r2'), 'hello-r2');
     await ensureProjectPackagesLoaded(pid);
     const scanner = getScannerForDir(src);
     const id = projectId(src, pid);
@@ -447,10 +476,10 @@ describe('syncs and project reloads run one at a time per project', () => {
     expect(loader.isLoaded(id)).toBe(true);
   });
 
-  it('the build route\'s reload racing a sync of the same id: no error, and the queued sync reloads nothing more', async () => {
+  it('a project reload (the trust click) racing a sync of the same id: no error, and the queued sync reloads nothing more', async () => {
     const pid = 'race-build';
     const drops = path.join(h.projectsRoot, pid, '_packages');
-    await writePkg(path.join(drops, 'b-pkg'), 'b-pkg', 'node');
+    await writePkg(path.join(drops, 'b-pkg'), 'b-pkg');
     await ensureProjectPackagesLoaded(pid);
     const scanner = getProjectPackageScanner(path.join(h.projectsRoot, pid));
     const id = projectId(drops, pid);
@@ -477,8 +506,8 @@ describe('syncs and project reloads run one at a time per project', () => {
     const pid = 'race-watch';
     const src = path.join(tmp, 'mounts', 'testpackages-race-watch');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
-    await writePkg(path.join(src, 'hello-r2'), 'hello-r2', 'wasm');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
+    await writePkg(path.join(src, 'hello-r2'), 'hello-r2');
     await ensureProjectPackagesLoaded(pid);
     const id = projectId(src, pid);
     await fs.writeFile(path.join(src, 'hello-r2', 'tools', 'touch.txt'), 'x');
@@ -491,10 +520,10 @@ describe('syncs and project reloads run one at a time per project', () => {
 describe('a source change after activation re-derives the flagged roots', () => {
   it('a flagged source attached after activation loads without clear-cache; unflagging drops it and its listener', async () => {
     const pid = 'late-attach';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     await ensureProjectPackagesLoaded(pid);
     const src = path.join(tmp, 'mounts', 'testpackages-late-attach');
-    await writePkg(path.join(src, 'late-src'), 'late-src', 'node');
+    await writePkg(path.join(src, 'late-src'), 'late-src');
     const srcId = packageInstanceIdFor('testpackages://late-src', pid);
     expect(loader.isLoaded(srcId)).toBe(false);
 
@@ -515,7 +544,7 @@ describe('a source change after activation re-derives the flagged roots', () => 
     const pid = 'unchanged-set';
     const src = path.join(tmp, 'mounts', 'testpackages-unchanged-set');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(src, 'kept'), 'kept', 'node');
+    await writePkg(path.join(src, 'kept'), 'kept');
     await ensureProjectPackagesLoaded(pid);
     const scans = vi.spyOn(ProjectPackageScanner.prototype, 'scan');
     const listed = h.listCalls.length;
@@ -529,11 +558,43 @@ describe('a source change after activation re-derives the flagged roots', () => 
     scans.mockRestore();
   });
 
+  it('a detected root\'s exclude change is a new scanner that reloads it narrowed; the next unchanged commit re-derives nothing', async () => {
+    const pid = 'detected-excludes';
+    const src = path.join(tmp, 'mounts', 'detected-excludes');
+    for (const name of ['ok', 'credentials']) {
+      await fs.mkdir(path.join(src, '.claude', 'skills', name), { recursive: true });
+      await fs.writeFile(path.join(src, '.claude', 'skills', name, 'SKILL.md'), `---\nname: gg-${name}\ndescription: ${name}\n---\nBody.\n`);
+    }
+    const row = (excludeGlobs: string[]): Record<string, unknown> => ({
+      slug: 'det', uriRoot: 'det://', containerRoot: src, scope: { kind: 'project' }, plane: 'local', packageFolders: [], enabled: true, kind: 'host',
+      detected: { roots: [{ path: '.claude', contributions: 'markdown-only', nested: [], marker: 'marker-dot-dir' }], maxMarkdownBytes: 1_000_000, excludeGlobs },
+    });
+    const id = packageInstanceIdFor('det://.claude', pid);
+    const skills = (): string[] => (loader.getStatus(id)?.definition.skills ?? []).map((f) => f.id ?? '').sort();
+    const rederived = (): number => h.log.filter((e) => e.msg.endsWith('Package roots re-derived') && e.meta?.projectId === pid).length;
+    h.extraRows.set(pid, [row([])]);
+    await ensureProjectPackagesLoaded(pid);
+    expect(skills()).toEqual(['gg-credentials', 'gg-ok']);
+
+    h.extraRows.set(pid, [row(['**/credentials/**'])]);
+    sourceChanged(pid);
+    await until(() => skills().length === 1);
+    expect(skills()).toEqual(['gg-ok']);
+    expect(rederived()).toBe(1);
+
+    const listed = h.listCalls.length;
+    sourceChanged(pid);
+    await until(() => h.listCalls.length > listed);
+    await settle(100);
+    expect(rederived()).toBe(1);
+    expect(skills()).toEqual(['gg-ok']);
+  });
+
   it('a commit landing while the project is still activating is applied after the activation', async () => {
     const pid = 'mid-activation';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     const src = path.join(tmp, 'mounts', 'testpackages-mid-activation');
-    await writePkg(path.join(src, 'late-src'), 'late-src', 'node');
+    await writePkg(path.join(src, 'late-src'), 'late-src');
     const srcId = packageInstanceIdFor('testpackages://late-src', pid);
     let open!: () => void;
     h.gate = new Promise<void>((resolve) => { open = resolve; });
@@ -547,11 +608,11 @@ describe('a source change after activation re-derives the flagged roots', () => 
     await until(() => loader.isLoaded(srcId));
   });
 
-  it('a directory shared by two projects holds ONE hub watcher and reloads BOTH projects on a change', async () => {
+  it('a directory shared by two projects opens NO watcher of the host\'s own; each project\'s folder signal re-reads it and reloads that project', async () => {
     const owner = 'shared-owner';
     const guest = 'shared-guest';
     const shared = path.join(h.projectsRoot, owner, '_packages');
-    await writePkg(path.join(shared, 'shared-pkg'), 'shared-pkg', 'node');
+    await writePkg(path.join(shared, 'shared-pkg'), 'shared-pkg');
     h.sources.set(guest, { dir: shared, scope: { kind: 'project' } });
     const acquire = vi.spyOn(getFsWatchHub(), 'acquire');
     await ensureProjectPackagesLoaded(owner);
@@ -560,13 +621,19 @@ describe('a source change after activation re-derives the flagged roots', () => 
     const guestId = packageInstanceIdFor('testpackages://shared-pkg', guest);
     expect(loader.isLoaded(ownerId)).toBe(true);
     expect(loader.isLoaded(guestId)).toBe(true);
-    expect(acquire.mock.calls.filter((c) => c[0] === shared)).toHaveLength(1);
+    expect(acquire.mock.calls.filter((c) => c[0] === shared)).toHaveLength(0);
     expect(getScannerForDir(shared).listenerCount).toBe(2);
     acquire.mockRestore();
 
     const reload = vi.spyOn(loader, 'reload');
     await editDescription(path.join(shared, 'shared-pkg'), 'edited on disk');
-    await until(() => reloadsOf(reload, ownerId) > 0 && reloadsOf(reload, guestId) > 0);
+    // What brain-core's sync watch sends for a change inside a stored package folder.
+    for (const listener of h.listeners) listener(owner, { source: 'packages', folder: 0 });
+    await until(() => reloadsOf(reload, ownerId) > 0);
+    expect(reloadsOf(reload, guestId)).toBe(0);
+    for (const listener of h.listeners) listener(guest, { source: 'testpackages', folder: 0 });
+    await until(() => reloadsOf(reload, guestId) > 0);
+    await until(() => h.log.some((row) => row.msg.endsWith('Package folder re-read') && row.meta?.projectId === guest && typeof row.meta?.rescan_ms === 'number'));
     reload.mockRestore();
   });
 });
@@ -575,14 +642,14 @@ describe('re-activation after clear-cache', () => {
   it('reloads nothing, and a newly flagged source survives a watch event on an OLD scanner', async () => {
     const pid = 'reactivate';
     const drops = path.join(h.projectsRoot, pid, '_packages');
-    await writePkg(path.join(drops, 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(drops, 'drop-a'), 'drop-a');
     await ensureProjectPackagesLoaded(pid);
     const dropId = projectId(drops, pid);
     const reload = vi.spyOn(loader, 'reload');
 
     // A source flagged after the first activation; clear-cache re-activates.
     const src = path.join(tmp, 'mounts', 'testpackages-reactivate');
-    await writePkg(path.join(src, 'late-src'), 'late-src', 'node');
+    await writePkg(path.join(src, 'late-src'), 'late-src');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
     resetProjectPackageActivation(pid);
     await ensureProjectPackagesLoaded(pid);
@@ -601,7 +668,7 @@ describe('re-activation after clear-cache', () => {
 describe('one activation state per process', () => {
   it('a second copy of the module (another server bundle) rescans with the list the first copy re-activated', async () => {
     const pid = 'two-bundles';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     vi.resetModules();
     const other = await import('../rescanProjectPackages');
     const otherActivation = await import('../projectPackages');
@@ -610,7 +677,7 @@ describe('one activation state per process', () => {
 
     // Flagged after the first activation; clear-cache re-activates through THIS copy.
     const src = path.join(tmp, 'mounts', 'testpackages-two-bundles');
-    await writePkg(path.join(src, 'late-src'), 'late-src', 'node');
+    await writePkg(path.join(src, 'late-src'), 'late-src');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
     resetProjectPackageActivation(pid);
     await ensureProjectPackagesLoaded(pid);
@@ -630,7 +697,7 @@ describe('default role grants — project scope only', () => {
     const pid = 'grant-user';
     const src = path.join(tmp, 'mounts', 'testpackages-grant-user');
     h.sources.set(pid, { dir: src, scope: { kind: 'user', userId: 'u1' } });
-    await writePkg(path.join(src, 'g-user'), 'g-user', 'node', granting);
+    await writePkg(path.join(src, 'g-user'), 'g-user', granting);
     await ensureProjectPackagesLoaded(pid);
     expect(h.updates.filter((u) => u.id === pid)).toEqual([]);
   });
@@ -639,11 +706,40 @@ describe('default role grants — project scope only', () => {
     const pid = 'grant-project';
     const src = path.join(tmp, 'mounts', 'testpackages-grant-project');
     h.sources.set(pid, { dir: src, scope: { kind: 'project' } });
-    await writePkg(path.join(src, 'g-proj'), 'g-proj', 'node', granting);
+    await writePkg(path.join(src, 'g-proj'), 'g-proj', granting);
     await ensureProjectPackagesLoaded(pid);
     const writes = h.updates.filter((u) => u.id === pid);
     expect(writes).toHaveLength(1);
     expect(writes[0]!.patch).toMatchObject({ roles: { member: { grantedFeatures: ['g.use'] } } });
+  });
+
+  it('a drop granting a NATIVE id is refused at the grant, audited with its package id, and still loads; its own id is granted', async () => {
+    const pid = 'grant-native';
+    h.nativeFeatures = ['server.unconfined'];
+    h.audits.length = 0;
+    const drop = path.join(h.projectsRoot, pid, '_packages', 'g-native');
+    await writePkg(drop, 'g-native', {
+      requires: {
+        providesFeatures: ['server.unconfined', 'x.use'],
+        defaultRoleGrants: { manager: ['server.unconfined', 'x.use'], member: ['server.unconfined'] },
+      },
+    });
+    await ensureProjectPackagesLoaded(pid);
+    const id = projectId(path.join(h.projectsRoot, pid, '_packages'), pid);
+    expect(loader.isLoaded(id)).toBe(true);
+    const writes = h.updates.filter((u) => u.id === pid);
+    expect(writes).toHaveLength(1);
+    const roles = (writes[0]!.patch as { roles?: Record<string, { grantedFeatures: string[] }> }).roles;
+    expect(roles?.manager.grantedFeatures).toEqual(['x.use']);
+    expect(roles?.member.grantedFeatures).toEqual([]);
+    expect(h.audits).toEqual([
+      expect.objectContaining({
+        action: 'package.grant_refused',
+        target: `${pid}/${id}`,
+        details: expect.objectContaining({ packageId: id, refused: { manager: ['server.unconfined'], member: ['server.unconfined'] } }),
+      }),
+    ]);
+    h.nativeFeatures = [];
   });
 });
 
@@ -653,8 +749,8 @@ it('exact source/path instance preserves owning scope and trust; invalid/missing
   const drops = path.join(h.projectsRoot, pid, '_packages');
   const scope = { kind: 'user', userId: 'alice' };
   h.sources.set(pid, { dir: source, scope });
-  await writePkg(path.join(drops, 'same-folder'), 'same-name', 'node');
-  await writePkg(path.join(source, 'same-folder'), 'same-name', 'node');
+  await writePkg(path.join(drops, 'same-folder'), 'same-name');
+  await writePkg(path.join(source, 'same-folder'), 'same-name');
   await ensureProjectPackagesLoaded(pid);
   const localId = 'packages://same-folder?project=exact-evidence&scope=project';
   const sourceId = 'testpackages://same-folder?project=exact-evidence&scope=user&user=alice';
@@ -684,7 +780,7 @@ it('exact source/path instance preserves owning scope and trust; invalid/missing
   await rescanProjectPackages('u1', pid);
   expect(h.deletions.slice(deletionStart)).toContainEqual({ projectId: pid, packageId: sourceId });
   expect(h.trust.get(pid)?.[sourceId]).toBeUndefined();
-  await writePkg(path.join(source, 'same-folder'), 'same-name', 'node');
+  await writePkg(path.join(source, 'same-folder'), 'same-name');
   await rescanProjectPackages('u1', pid);
   expect(loader.getStatus(sourceId)?.definition.access?.trust).toBe('untrusted');
 });
@@ -696,9 +792,9 @@ describe('the drop zone follows its `packages` source; a switched-off source lis
   });
   const greyOf = (pid: string) => listAllActivatedPackages(pid).filter((p) => p.sourceDisabled);
 
-  it('(iii) no `packages` row → the drop loads; a switched-off `packages` source → it does not, and lists under the id it loads as', async () => {
+  it('(iii) a switched-off `packages` source does not load its folder and lists it under the id it loads as; control: no stored folder → nothing loads', async () => {
     const pid = 'drop-follows';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     const dropId = packageInstanceIdFor('packages://drop-a', pid);
     h.extraRows.set(pid, [dropRow(pid, false)]);
     await ensureProjectPackagesLoaded(pid);
@@ -723,16 +819,17 @@ describe('the drop zone follows its `packages` source; a switched-off source lis
     expect(h.trust.get(pid)?.[dropId]).toBe('trusted');
     expect(getProjectPackageScanner(path.join(h.projectsRoot, pid)).listenerCount).toBe(0);
 
-    // Paired control: no `packages` row at all → the drop loads (a fresh project).
+    // Paired control: no `packages` row (a 0.4.2 home before the upgrade step) → the host has no drop rule of its own.
     const fresh = 'drop-no-row';
-    await writePkg(path.join(h.projectsRoot, fresh, '_packages', 'drop-a'), 'drop-a', 'node');
+    h.noDropRow.add(fresh);
+    await writePkg(path.join(h.projectsRoot, fresh, '_packages', 'drop-a'), 'drop-a');
     await ensureProjectPackagesLoaded(fresh);
-    expect(loader.isLoaded(packageInstanceIdFor('packages://drop-a', fresh))).toBe(true);
+    expect(loader.isLoaded(packageInstanceIdFor('packages://drop-a', fresh))).toBe(false);
   });
 
-  it('(i) no source-roots service → the drop loads', async () => {
+  it('(i) no source-roots service → nothing loads (no folder is stored anywhere the host could read)', async () => {
     const pid = 'drop-no-service';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     const core = h.core as { services: Map<string, unknown> };
     const services = core.services;
     core.services = new Map();
@@ -741,12 +838,12 @@ describe('the drop zone follows its `packages` source; a switched-off source lis
     } finally {
       core.services = services;
     }
-    expect(loader.isLoaded(packageInstanceIdFor('packages://drop-a', pid))).toBe(true);
+    expect(loader.isLoaded(packageInstanceIdFor('packages://drop-a', pid))).toBe(false);
   });
 
   it('(ii) an unreadable source list loads nothing and leaves the project unactivated; the retry is spaced, then loads', async () => {
     const pid = 'drop-enum-fails';
-    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a', 'node');
+    await writePkg(path.join(h.projectsRoot, pid, '_packages', 'drop-a'), 'drop-a');
     const dropId = packageInstanceIdFor('packages://drop-a', pid);
     h.failing.add(pid);
     const t0 = Date.now();
@@ -775,7 +872,7 @@ describe('the drop zone follows its `packages` source; a switched-off source lis
   it('a switched-off source\'s folders list from their manifests (no definition, nothing loaded); a source change re-reads them, an unchanged folder mtime does not', async () => {
     const pid = 'grey-folder';
     const src = path.join(tmp, 'mounts', 'off-grey-folder');
-    await writePkg(path.join(src, 'grey-a'), 'grey-a', 'wasm');
+    await writePkg(path.join(src, 'grey-a'), 'grey-a');
     const scope = { kind: 'user', userId: 'alice' };
     h.extraRows.set(pid, [{ slug: 'offsrc', uriRoot: 'offsrc://', containerRoot: src, scope, packageFolders: [''], enabled: false, kind: 'folder' }]);
     const loads = vi.spyOn(loader, 'load');
@@ -801,7 +898,7 @@ describe('the drop zone follows its `packages` source; a switched-off source lis
     sourceChanged(pid);
     await until(() => listDisabledPackageRows(pid)[0]?.name === 'Renamed');
     // A new folder moves the mtime: the next rescan lists it.
-    await writePkg(path.join(src, 'grey-b'), 'grey-b', 'node');
+    await writePkg(path.join(src, 'grey-b'), 'grey-b');
     await rescanProjectPackages('u1', pid);
     expect(listDisabledPackageRows(pid).map((r) => r.name).sort()).toEqual(['Renamed', 'grey-b']);
   });

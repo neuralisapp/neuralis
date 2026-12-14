@@ -201,22 +201,27 @@ An install that runs the published image gets `image: neuralisapp/neuralis:<tag>
 `--compose-only` refuses the same way, writing nothing. To move to another release (or back
 to the previous one) by hand, change that line, then `neuralis setup --compose-only`
 (`neuralis setup --compose-only` in an image-only folder) and `docker compose up -d -V` —
-`update --apply` does all of it, on an npm install folder and an image-only folder alike. An npm install folder that registers packages of its own runs its
-derived image instead: a `build:` block over the generated `operator-image/` context (a Dockerfile
-`FROM` that same tag, `operator.json` — the folder's dependency lines but `neuralis` — and a copy of
-the build helper) with `image: neuralis-<project>:<tag>-<hash>`; the hash covers the context, so a
-new package set or release is a new name and an unchanged one builds from cache. No operator
-package, no context: the plain `image:` line. The development checkout's `build:` block is
-described next.
+`update --apply` does all of it, on an npm install folder and an image-only folder alike. An npm install folder whose install record has pinned code packages to burn
+(`own-packages.md`) runs its derived image instead: a `build:` block over the generated
+`operator-image/` context (a Dockerfile `FROM` that same tag, `burn.json` — the record's burnable
+rows as npm lines and their pins —, the running host's npm lock and a copy of the build helper)
+with `image: neuralis-<project>:<tag>-<hash>`; the hash covers the context, so a new burn or
+release is a new name and an unchanged one builds from cache. Nothing to burn, no context: the
+plain `image:` line. The same step takes over, once, the dependency lines an older release's
+install folder carried into the record (`package.json.pre-0.4.3` keeps the old manifest; it prints
+the way back), and only when no data-format upgrade is pending. The development checkout's
+`build:` block is described next.
 
 On an install that builds an image — the development checkout's whole image, or an install
-folder's derived one — the `neuralis` service's `build:` block is derived here too: one named context per registered local package (a folder or tarball
-that no longer exists stops the regeneration, named), the `<NEURALIS_HOME>/build/`
-folder (the kept build lock and the private-scope record, which this step feeds), and —
-when `.env` names `NEURALIS_BUILD_NPMRC` — that file as a build secret (its PATH only;
-a default `registry=` line or no scope line is refused). Any other image install (a public clone,
-a pulled image) builds nothing, so setup names a registered local package such an image cannot
-carry.
+folder's derived one — the `neuralis` service's `build:` block is derived here too: the burn's
+named contexts (`burn` — `burn.json`, written to `<NEURALIS_HOME>/build/burn` on the checkout —
+and `trees`, the store root `<NEURALIS_HOME>/packages/cache`; a row the image must carry with
+neither a registry pin nor its stored tree stops the regeneration, named), on the checkout `target: burned` when
+something burns, the `<NEURALIS_HOME>/build/` folder (the private-scope record, which this step
+feeds), and — when `.env` names `NEURALIS_BUILD_NPMRC` — that file as a build secret (its PATH
+only; a default `registry=` line or no scope line is refused). A `file:`/`link:` line in the
+checkout's host manifest stops it, named. Any other image install (a public clone, a pulled
+image) builds nothing, so setup names the recorded packages such an image cannot carry.
 
 Up to three services are emitted:
 
@@ -228,6 +233,13 @@ Up to three services are emitted:
   then `--compose-only` + `up -d`). Opted in, Docker holds the host's 1455
   while the stack runs: a native `codex login` on that host cannot use it, and `up`
   fails while something else holds it. Off, the Finish callback URL field is the path.
+  Its `security_opt` names `seccomp-private-tmp.json`, which setup (and every
+  `--compose-only`, so `update --apply` too) copies beside the compose file: Docker's
+  default profile plus three argument-filtered rules, so a confined shell gets its own
+  `/tmp` (`OS shell sandbox: private /tmp on` in the boot log). Never replace it with
+  `seccomp=unconfined` or `apparmor=unconfined`; where the kernel still refuses the
+  namespace (Ubuntu 24.04's AppArmor userns rule) the log says `off: <reason>` and
+  `/tmp` stays shared.
 - **`qdrant`** — emitted only if you chose the compose-managed vector database. Bound to
   loopback; data in the `qdrant-data` named volume, snapshots in `qdrant-snapshots`. It requires its API key
   (`QDRANT__SERVICE__API_KEY`) on every request and sits on its OWN compose network:
@@ -402,8 +414,9 @@ The desktop app's host — `neuralis up`, adopting a home a Docker install set u
 | `QDRANT_DASHBOARD` | Qdrant web dashboard switch (`on` / `off`, default `on`) | Operator switch for the static dashboard SPA at `127.0.0.1:<NEURALIS_QDRANT_PORT>/dashboard`. `off` makes the compose regen emit `QDRANT__SERVICE__ENABLE_STATIC_CONTENT=false` to the qdrant service (the API is unaffected). Flow: edit `.env` → `neuralis setup --compose-only` → `docker compose up -d`. Not a secret; a full setup re-run rewrites the line to `on`. Bounded exposure either way: the dashboard is a static SPA, its API calls 401 without the key, and after the network isolation it is reachable only from the app container and the host loopback. |
 | `BRAIN_INFRA_MODE` | In-process brain (`local`) vs external mode | Default `local`. |
 | `NEURALIS_BUILTINS` | Comma-separated FULL package-id list override (e.g. `@neuralis/agent-core,@neuralis/brain-core`) | Optional, a development override. Omit for full builtin set; leaving the virtual desktop out of a deployment is the platform setting `disabledBuiltinPackages`. |
-| ~~`NEURALIS_PKG_LINKS`~~ (+ its `NODE_PATH` fallback) | — | RETIRED: a `--pkg` mount binds the folder onto `node_modules/<name>`, so nothing reads a link list: a line an older host left in the override is inert, and `mount add <dir> --pkg <name>` gives that folder its bind. |
-| `NEURALIS_BUILD_NPMRC` | Path to the operator's `.npmrc` for a private registry (scope lines only: `@scope:registry=<url>` + its `_authToken` line, never a default `registry=`) | Hand-written in `.env`, carried by setup, never asked. The compose regen passes the FILE to the image build as a BuildKit secret (never a layer, build arg or `compose config` value) and fails, naming the problem, on a missing file, a default `registry=` line or no scope line. `neuralis pkg add` refuses a package whose dependency is in a scope known to be private (`<NEURALIS_HOME>/build/private-scopes.json`, a lock, a manifest) with no line here. |
+| ~~`NEURALIS_PKG_LINKS`~~ (+ its `NODE_PATH` fallback) | — | RETIRED: nothing reads a link list; a line an older host left in the override is inert (`mounts.md` §Package folders). |
+| `NEURALIS_BUILD_NPMRC` | Path to the operator's `.npmrc` for a private registry (scope lines only: `@scope:registry=<url>` + its `_authToken` line, never a default `registry=`) | Hand-written in `.env`, carried by setup, never asked. The compose regen passes the FILE to the image build as a BuildKit secret (never a layer, build arg or `compose config` value) and fails, naming the problem, on a missing file, a default `registry=` line or no scope line. The image build refuses a package whose dependency is in a scope known to be private (`<NEURALIS_HOME>/app/config/private-scopes.json`, which setup copies into `build/`; a lock; a manifest) with no line here. |
+| `NEURALIS_PACKAGE_RUNNER_INTERNAL_HOSTS` | Internal `host:port` targets a package runner may reach (comma-separated, exact) | Hand-written in `.env`, read at boot. A runner reaches any public address without it; an internal one only from this list. Loopback, link-local / metadata addresses and the host's own ports stay refused even when listed (warned at boot). Topology, never a platform setting. |
 | `NEURALIS_DOCKER_OVERLAY` | Audit marker for `--with-docker` overlay capability | `1` when the LLM shell can drive the host Docker daemon. |
 | `NEURALIS_DOCKER` | "We are running inside Docker" flag | `true` in the generated compose env; setup also reads it. The workspace learns it at runtime from the server (the same detection), so one build serves the image and the desktop app; `neuralis up` never sets it. |
 | `LOCAL_UID`, `LOCAL_GID`, `DOCKER_GID` | Container uid/gid + docker-group GID | Written by setup for Docker only; baked into the generated compose (`user:` / `group_add:`). |

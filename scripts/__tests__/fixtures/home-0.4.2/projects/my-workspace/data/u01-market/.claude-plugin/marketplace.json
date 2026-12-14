@@ -1,0 +1,1 @@
+{"name":"u01-market","owner":{"name":"u01 fixture"},"plugins":[{"name":"u01-alpha-plugin","source":"./plugins/u01-alpha-plugin","description":"u01 fixture plugin A"},{"name":"u01-beta-plugin","source":"./plugins/u01-beta-plugin","description":"u01 fixture plugin B"}]}

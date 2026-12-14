@@ -39,7 +39,7 @@ function context(): CliContext & { out: string[]; err: string[] } {
   };
 }
 
-const OPS = ['setup', 'rebuild', 'sync', 'update', 'upgrade', 'mount', 'pkg', 'user', 'checkpoint', 'backup', 'restore', 'qdrant-upgrade', 'reset-vector', 'convert', 'up', 'down', 'status', 'start', 'tunnel'];
+const OPS = ['setup', 'rebuild', 'sync', 'update', 'upgrade', 'mount', 'user', 'checkpoint', 'backup', 'restore', 'qdrant-upgrade', 'reset-vector', 'convert', 'up', 'down', 'status', 'start', 'tunnel'];
 const CLIENT = ['login', 'logout', 'whoami', 'request', 'skill', 'package', 'device', 'mcp', 'plugin', 'launch'];
 const RESERVED = ['fs', 'agent', 'workflow', 'shells', 'git', 'source', 'connect'];
 
@@ -77,6 +77,28 @@ describe('the verbs', () => {
     for (const step of ['npm install -g @neuralis/cli', 'neuralis device pair', 'neuralis device install', 'neuralis device status', 'neuralis device grant', 'neuralis device run']) expect(text).toContain(step);
     expect(OPS_COMMANDS.map((m) => m.name)).not.toContain('host-broker');
     expect(readFileSync(join(scriptsDir, 'cli', 'registry.mts'), 'utf-8')).not.toMatch(/host-broker\.mts/);
+    // `pkg` is gone: every package installs through the one client path, and the answer names it.
+    const pkg = context();
+    expect(await dispatch(['pkg', 'add', '@acme/x'], pkg)).toBe(1);
+    const gone = pkg.err.join('');
+    expect(gone).toContain('"pkg" is gone: every package installs with `neuralis package install` (@neuralis/cli)');
+    for (const step of ['neuralis package install', 'neuralis package list', 'neuralis package update', 'neuralis package remove', 'rebuild']) expect(gone).toContain(step);
+    expect(OPS_COMMANDS.map((m) => m.name)).not.toContain('pkg');
+    expect(existsSync(join(scriptsDir, 'pkg.mts'))).toBe(false);
+  });
+
+  it('`mount --pkg` refuses by name with the install command, and writes nothing', async () => {
+    const { run: mount } = await import('../mount.mts');
+    const folder = mkdtempSync(join(tmpdir(), 'neuralis-mount-pkg-'));
+    try {
+      const ctx: CliContext = { packageDir: hostRoot, installDir: folder, cwd: folder, env: {}, stdin: process.stdin, stdout: () => {}, stderr: () => {} };
+      for (const argv of [['add', '/w/acme', '--pkg', '@acme/x'], ['remove', '--pkg', '@acme/x']]) {
+        await expect(mount(argv, ctx), argv.join(' ')).rejects.toThrow('"mount --pkg" is gone: a package folder joins the host with `neuralis package install <folder>` (@neuralis/cli)');
+      }
+      expect(readdirSync(folder)).toEqual([]);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('control: an unknown verb is "unknown", help lists every verb and exits 0', async () => {
@@ -91,7 +113,7 @@ describe('the verbs', () => {
   it('every verb module loads with no side effect at import and exports the run the adapter calls', async () => {
     const registry = readFileSync(join(scriptsDir, 'cli', 'registry.mts'), 'utf-8');
     const targets = [...new Set([...registry.matchAll(/import\('(\.\.\/[a-z-]+\.mts)'\)/g)].map((m) => m[1]!))];
-    expect(targets.length).toBe(16); // `backup.mts` serves backup and restore; `up.mts` serves up, down and status
+    expect(targets.length).toBe(15); // `backup.mts` serves backup and restore; `up.mts` serves up, down and status
     for (const target of targets) {
       const mod = (await import(join(scriptsDir, 'cli', target))) as { run?: unknown };
       expect(typeof mod.run, target).toBe('function');
@@ -129,7 +151,7 @@ describe('one dispatch path', () => {
     expect(manifest.bin).toEqual({ neuralis: 'bin/neuralis.mjs' });
     expect(manifest.files).toContain('bin');
     const aliases = Object.entries(manifest.scripts).filter(([name]) => name.startsWith('neuralis:') || name === 'reset:vector');
-    expect(aliases.length).toBe(15);
+    expect(aliases.length).toBe(14);
     for (const [name, command] of aliases) {
       const verb = /^node --import tsx scripts\/cli\/registry\.mts ([a-z-]+)$/.exec(command)?.[1];
       expect(verb, `${name}: ${command}`).toBeDefined();
@@ -224,14 +246,14 @@ describe('the image gate — one field on each verb row', () => {
   });
 
   it('build, sync, register and convert refuse by name — with what to do instead, never promising a verb that exists today', () => {
-    for (const verb of ['rebuild', 'sync', 'pkg', 'convert']) {
+    for (const verb of ['rebuild', 'sync', 'convert']) {
       let refusal: unknown = null;
       try { route(verb, [], at(folder)); } catch (error) { refusal = error; }
       expect((refusal as CliExit).message, verb).toBe(`"${verb}" does not run on an image-only install folder`);
     }
-    let pkg: unknown = null;
-    try { route('pkg', ['add', 'x'], at(folder, INSIDE)); } catch (error) { pkg = error; }
-    const detail = (pkg as CliExit).detail.join('\n');
+    let rebuild: unknown = null;
+    try { route('rebuild', [], at(folder, INSIDE)); } catch (error) { rebuild = error; }
+    const detail = (rebuild as CliExit).detail.join('\n');
     expect(detail).toContain('`neuralis package install <name>`');
     expect(detail).not.toContain('later release');
     expect(detail).toContain('`docker compose up -d -V`');
@@ -269,23 +291,26 @@ describe('the image gate — one field on each verb row', () => {
     expect(composeRunArgs({ project: 'p', app: 'web' }, 'upgrade', ['--apply'], { tty: false, operator: undefined, binds: ['-v', '/h/device:/.neuralis/device'] })).toEqual(['compose', '-p', 'p', 'run', '--rm', '--no-deps', '-T', '-v', '/h/device:/.neuralis/device', 'web', 'node', 'bin/neuralis.mjs', 'upgrade', '--apply']);
   });
 
-  it('an upgrade run of the app service binds the broker secret (read-only) and the WHOLE device folder, at their HOST paths', () => {
+  it('an upgrade run of the app service binds the broker secret and the build folder (read-only) and the WHOLE device folder, at their HOST paths', () => {
     const inside = { NEURALIS_DOCKER: 'true', NEURALIS_HOST_HOME: '/srv/op/.neuralis' };
     const home = mkdtempSync(join(tmpdir(), 'nrs-upgrade-binds-'));
     try {
-      // Nothing there: nothing bound, and no folder made (Docker would make it root-owned).
-      expect(upgradeDeviceBinds(inside, home)).toEqual([]);
+      // Nothing there: only the build folder, made here (as this user — Docker would make it root-owned) and
+      // bound read-only, so the step that reads a private-scope record from it sees "none" instead of blocking.
+      expect(upgradeDeviceBinds(inside, home)).toEqual(['-v', '/srv/op/.neuralis/build:/.neuralis/build:ro']);
       expect(existsSync(join(home, 'device'))).toBe(false);
+      expect(existsSync(join(home, 'build'))).toBe(true);
       // A broker secret: the device folder is made (0700) so the identity the upgrade writes lands on the host.
       mkdirSync(join(home, 'host-broker'));
       expect(upgradeDeviceBinds(inside, home)).toEqual([
         '-v', '/srv/op/.neuralis/host-broker:/.neuralis/host-broker:ro',
         '-v', '/srv/op/.neuralis/device:/.neuralis/device',
+        '-v', '/srv/op/.neuralis/build:/.neuralis/build:ro',
       ]);
       expect(statSync(join(home, 'device')).mode & 0o777).toBe(0o700);
       // A device folder alone (the per-host identities live below it): bound whole.
       rmSync(join(home, 'host-broker'), { recursive: true });
-      expect(upgradeDeviceBinds(inside, home)).toEqual(['-v', '/srv/op/.neuralis/device:/.neuralis/device']);
+      expect(upgradeDeviceBinds(inside, home)).toEqual(['-v', '/srv/op/.neuralis/device:/.neuralis/device', '-v', '/srv/op/.neuralis/build:/.neuralis/build:ro']);
       // Outside the one-shot container, or with no host path: nothing.
       expect(upgradeDeviceBinds({}, home)).toEqual([]);
       expect(upgradeDeviceBinds({ NEURALIS_DOCKER: 'true' }, home)).toEqual([]);

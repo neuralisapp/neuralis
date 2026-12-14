@@ -9,10 +9,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { PackageQueryRouter } from '@neuralis/package-system';
 import { requireSession } from '@/server/auth/session';
-import { handleDefaultCommunityPackageQuery } from '@/server/packages/dispatch';
+import { handleDefaultCommunityPackageQuery, unheldPackageQuery } from '@/server/packages/dispatch';
 import { ensureCommunityRuntime, getCommunityPackageRegistry } from '@/server/packages/runtime';
 import { ensureProjectPackagesLoaded } from '@/server/packages/projectPackages';
 import { canManagePackages, resolveProjectAccess } from '@/server/projects/access';
+import { callerDefinitionOf, isPackageAddressable } from '@/server/packages/packageVisibility';
 import { rolePriority, rolePrioritiesOf } from '@neuralis/package-system/access';
 
 let _queryRouter: PackageQueryRouter | null = null;
@@ -62,6 +63,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
     await ensureProjectPackagesLoaded(projectId);
 
+    // A package this caller cannot see answers exactly like one the registry does not hold —
+    // judged on the definition the query answers with (a hosted name's at the caller's level).
+    const agentId = typeof body?.agentId === 'string' ? body.agentId : undefined;
+    const registered = getCommunityPackageRegistry().getPackage(packageId);
+    const definition = registered && callerDefinitionOf(packageId, { projectId, userId: sessionUserId, ...(agentId ? { agentId } : {}) });
+    if (registered && (!definition || !(await isPackageAddressable(definition, projectId, access)))) {
+      return NextResponse.json({ error: unheldPackageQuery(packageId).error }, { status: 404 });
+    }
+
     const result = await getCommunityQueryRouter().dispatch({
       packageId,
       operation,
@@ -72,7 +82,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       context: {
         userId: sessionUserId,
         projectId,
-        agentId: typeof body?.agentId === 'string' ? body.agentId : undefined,
+        agentId,
         role: access.member.role,
         priority: rolePriority(access.member.role, access.role.priority),
         rolePriorities: rolePrioritiesOf(access.project.roles),

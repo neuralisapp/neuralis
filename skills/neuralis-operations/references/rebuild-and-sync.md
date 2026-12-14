@@ -6,16 +6,21 @@
 neuralis rebuild               # the ONLY supported rebuild (`pnpm neuralis:rebuild` on the development checkout)
 ```
 
-What it builds is what the regenerated compose file says. The development checkout builds the
-whole image. An npm install folder whose `package.json` registers packages of its own (`pkg add`)
-builds ONE derived image of this install — the release image `NEURALIS_IMAGE_TAG` names plus those
-packages, named `neuralis-<project>:<tag>-<hash>` and built from the `operator-image/` context setup
-writes beside the compose file — and with none it builds nothing and recreates the stack on the
-release image. An unchanged set builds from cache; the derived image builds again only when the
-set, a `file:` source or the release tag changes (the run prints which image it is).
+What it builds is what the regenerated compose file says, and it BURNS the install record's
+pinned code packages into it — the rows `installed`, `image`, `image-stale` and `image-pending`
+of `<NEURALIS_HOME>/app/config/packages.lock.json`; a folder source (`linked`) and a declarative
+package stay out (`own-packages.md`). Before Docker runs it prints the plan (`burn :` and
+`stays out :`), and once the new container is up it moves each burned row to `image`. The
+development checkout builds the whole image, with the burn as its last stage. An npm install
+folder with something to burn builds ONE derived image of this install — the release image
+`NEURALIS_IMAGE_TAG` names plus the burn, named `neuralis-<project>:<tag>-<hash>` and built from the
+`operator-image/` context setup writes beside the compose file — and with nothing to burn it
+builds nothing and recreates the stack on the release image. An unchanged burn builds from cache;
+the derived image builds again only when a burned row, the running host's npm lock or the release
+tag changes (the run prints which image it is).
 
 Never substitute a raw `docker compose` invocation. The wrapper regenerates the compose
-file (the build's local packages and private-registry secret are derived from it), runs the
+file (the burn and the private-registry secret are derived from it), runs the
 load-bearing `up -d --build -V` from the right directory with no `-f` flag, prints what the
 build refused, and performs bounded cache cleanup. Each step is load-bearing and skipping
 one has caused real outages — the next section.
@@ -40,12 +45,14 @@ exists to prevent.
 The wrapper exists because three details of the correct invocation are impossible to
 remember and expensive to get wrong.
 
-**It regenerates the compose file first.** The build's inputs — one named context per
-registered local package, the build lock kept for them, the private-registry `.npmrc`
-secret — are derived from this machine at that moment, so a `pkg add` or `pkg remove`
-takes effect at the next rebuild with nothing else to run. A registered folder that no
-longer exists or an unusable `.npmrc` stops it here, named, before Docker runs. A raw
-`docker compose up --build` builds with whatever the last regeneration wrote.
+**It regenerates the compose file first.** The build's inputs — the burn's named contexts
+(`burn.json` under `<NEURALIS_HOME>/build/burn`, the store folders under
+`<NEURALIS_HOME>/packages/cache`), the private-scope record, the private-registry `.npmrc`
+secret — are derived from the install record at that moment, so a package installed, updated or
+removed while the host runs reaches the image at the next rebuild with nothing else to run. A
+burned row with neither a registry pin nor its stored tree, a `file:` line in the host manifest, or an unusable
+`.npmrc` stops it here, named, before Docker runs. A raw `docker compose up --build` builds with
+whatever the last regeneration wrote, and moves no row to `image`.
 
 **It runs from the host folder with no `-f` flag.** Compose merges
 `docker-compose.override.yml` only under exactly those conditions. Pass `-f`, or run
@@ -79,7 +86,8 @@ its supposed ceiling. A failed build cleans nothing and exits with the build's o
 
 | You changed | Action |
 |---|---|
-| any package source, manifest, skill or tool; a package registered or removed | **rebuild** — the runtime reads baked `node_modules` |
+| any platform package's source, manifest, skill or tool | **rebuild** — the runtime reads baked `node_modules` |
+| a package installed, updated or removed while the host runs | `neuralis package restart` loads it; a **rebuild** burns the pinned rows into the image |
 | package UI classes | nothing extra — the package's own rebuild or sync carries its `app/` sources, and the host compiles ONE package stylesheet from them when it loads the package set |
 | host `src/` | **rebuild** — the runtime serves a standalone build |
 | dependencies, Dockerfile, lockfile | **rebuild** |
@@ -170,9 +178,9 @@ fix is deriving the set from the discovery scanner instead of restating it.
 source edit does not touch that until something compiles it — so a check-first ordering
 would answer a question about the previous build and report "nothing to sync" for
 precisely the case you invoked it for. `status` and `--dry-run` deliberately do not
-build: both promise to change nothing. A workspace package builds with its dependents; a
-local folder builds in its own root, and a folder bound over its installed copy
-(`mount add --pkg`) is not swapped at all — the restart loads it.
+build: both promise to change nothing. A workspace package builds with its dependents. A
+package installed while the host runs is never synced: `neuralis package update NAME` is its
+path.
 
 ## Fingerprints
 
@@ -185,7 +193,8 @@ local folder builds in its own root, and a folder bound over its installed copy
 | a package injected by sync survived a plain recreate | that is expected — sync writes into the container's tree; only a rebuild with `-V` restores the image's |
 | a desktop image change had no effect | it is a **separate image** and a host rebuild does not build it |
 | a package's widgets show *"This widget cannot be rendered by this host."* after an upgrade | its UI module was refused — the placeholder, Admin health `ui-modules` and the rebuild's output name the reason; `react-major` / `host-api-version` mean the module predates this host → its owner rebuilds it with `neuralis-build ui` (`build:ui`); `no-install-export` means its entry exports no `install<Name>HostComponents` |
-| a registered package is missing, the rest runs | the build or the start refused it — the rebuild printed `package refused`, Admin health `builtin-packages` names it, `/api/health` counts it (`refusedBuiltins`) |
-| the rebuild stops before Docker: `the build inputs are not usable` | a registered folder or tarball is gone (restore it, or `pkg remove` it), more than eight local packages, or `NEURALIS_BUILD_NPMRC` names a missing file / carries a default `registry=` line |
-| the build (or `pkg add`) stops naming a scope and `NEURALIS_BUILD_NPMRC` | a dependency is in a scope seen served privately (`<NEURALIS_HOME>/build/private-scopes.json`, a lock or a manifest) that the `.npmrc` does not route — add the scope line, or delete the scope's entry from that file if it is public now; nothing was asked of the public registry |
+| a recorded package is missing, the rest runs | the build or the start refused it — the rebuild printed `package refused`, Admin health `builtin-packages` names it, `/api/health` counts it (`refusedBuiltins`) |
+| the rebuild stops before Docker: `the build inputs are not usable` | a row the image must carry has neither a registry pin nor its store folder under `<NEURALIS_HOME>/packages/cache` (reinstall it while the host runs: `neuralis package update NAME`), a `file:`/`link:` line in the host manifest (delete it, then `neuralis package install FOLDER`), or `NEURALIS_BUILD_NPMRC` names a missing file / carries a default `registry=` line |
+| a burned row stays `image-pending` / `image-stale` after a rebuild | the rebuild names it: the image does not carry it, or its installed integrity differs from the pin — the row is unchanged; read the `install record :` lines |
+| the build stops naming a scope and `NEURALIS_BUILD_NPMRC` | a dependency is in a scope seen served privately (`<NEURALIS_HOME>/app/config/private-scopes.json`, a lock or a manifest) that the `.npmrc` does not route — add the scope line, or delete the scope's entry from that file if it is public now; nothing was asked of the public registry |
 | an MCP sidecar (shim/Dockerfile) change had no effect | `neuralis rebuild` builds `neuralisapp/mcp-sidecar:<version>` (the host's own version) only when its `io.neuralis.sidecar.source-hash` label differs from the directory — check the rebuild's `sidecar image` line (`up to date` vs `building`), `--no-sidecar` was not passed, and that running sidecars are idle-reaped (they keep the OLD shim until re-ensured) |

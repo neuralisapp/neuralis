@@ -35,6 +35,7 @@ import {
   restoreCheckpoint,
 } from '@neuralis/package-system/data';
 import { CliExit, type CliContext } from './cli/registry.mts';
+import { APP_ANSWERS_ON } from './cli/upgradeLines.mts';
 import { spell } from './cli/spelling.mts';
 import { composeDetail, readComposeStack, type ComposeAnswer } from './host-broker/helper.mts';
 import { bindMountOf, loadHostEnv } from './setup/detect.mts';
@@ -95,7 +96,7 @@ export async function checkOffline(
   const onComposeNetwork = probes.composeService ?? process.env.NEURALIS_DOCKER === 'true';
   for (const url of urls) {
     const answer = await probes.http(url);
-    if (answer.kind === 'answered') return { offline: false, reason: `the app answers on ${url}` };
+    if (answer.kind === 'answered') return { offline: false, reason: `${APP_ANSWERS_ON}${url}` };
     if (answer.kind === 'unknown') return cannotProve(`${url}: ${answer.detail}`);
     if (url === service && answer.code === 'ENOTFOUND' && !onComposeNetwork) {
       return cannotProve(`${url}: ENOTFOUND — this container is on no compose network of the install; run the command from the install folder as \`neuralis <command>\``);
@@ -171,6 +172,16 @@ export function composeProbe(cwd: string): Promise<ComposeAnswer> {
 export function checkpointsArePersistent(home: string, inContainer: boolean, mountinfo: () => string = () => readFileSync('/proc/self/mountinfo', 'utf-8')): boolean {
   if (!inContainer) return true;
   return bindMountOf(resolve(home, 'checkpoints'), mountinfo()) !== null;
+}
+
+/**
+ * Inside a container `<home>/build` is visible only when a run binds it (the
+ * compose file binds `app`, `projects`, `checkpoints` and `packages`, never `build`): a step
+ * that reads it refuses until then. Outside a container it is the home's own.
+ */
+export function buildIsVisible(home: string, inContainer: boolean, mountinfo: () => string = () => readFileSync('/proc/self/mountinfo', 'utf-8')): boolean {
+  if (!inContainer) return true;
+  return bindMountOf(resolve(home, 'build'), mountinfo()) !== null;
 }
 
 /** The app's host port: `.env` NEURALIS_APP_PORT (pass the file's values when they are not loaded), else 3100. */

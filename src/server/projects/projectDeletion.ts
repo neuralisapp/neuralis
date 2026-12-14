@@ -38,6 +38,7 @@ import {
   markProjectIdPurged,
   setProjectArchived,
 } from '../store/ProjectStore';
+import { mcpOwnCredentialProjectOf } from '@neuralis/package-system/contracts';
 import { getCredentialStore } from '../store/credentialStoreInstance';
 
 /** Thrown when restore/permanent-delete is attempted on a wrong-state project. */
@@ -107,6 +108,10 @@ export async function purgeProject(id: string): Promise<void> {
   // (7) The project's agent-scoped credentials — `agents/<id>/` IS this
   // project, so a same-slug agent of another tenant is never touched.
   getCredentialStore().deleteProjectAgentScopes(id);
+
+  // (8) Every user's OWN MCP accounts of this project (`mcp.<sid>.own.<id>.…`);
+  // the rest of a user's scope belongs to the user, not to the project.
+  getCredentialStore().deleteUserCredentials((credentialId) => mcpOwnCredentialProjectOf(credentialId) === id);
 }
 
 /**

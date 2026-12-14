@@ -151,6 +151,7 @@ export async function GET(request: NextRequest) {
   const state = searchParams.get('state');
   const error = searchParams.get('error');
   const errorDescription = searchParams.get('error_description');
+  const iss = searchParams.get('iss');
   const appOrigin = resolveTrustedAppOrigin(request.url);
 
   log.info('callback hit', {
@@ -208,6 +209,7 @@ export async function GET(request: NextRequest) {
       code: code ?? '',
       state,
       sessionUserId: sessionUser?.id,
+      ...(iss !== null ? { iss } : {}),
       ...(forwardedError ? { error: forwardedError } : {}),
     });
     if (result.workspaceQuery) {

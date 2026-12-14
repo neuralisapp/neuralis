@@ -1,36 +1,24 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
-  LOCAL_SOURCE_SLOTS,
   PRIVATE_SCOPES_FILE,
   decideSetConflicts,
   feedPrivateScopeRecord,
-  filesWhitelistProblems,
-  importerLockDrift,
-  listLocalSources,
-  localSourceDirName,
-  lostLockLines,
   npmrcProblems,
   parsePrivateScopeRecord,
-  planLocalSources,
-  prepareLocalManifest,
   privateScopes,
   releaseAgeExcludeFlags,
-  lockImporterMismatch,
-  staleLockedTarballs,
   unroutedPrivateScopes,
-  withLocalMemberGlob,
 } from '../build-workspace.mjs';
 
 /**
- * The build workspace adapter — the half the Dockerfile runs (`stage`) and the
- * half the host runs (`planLocalSources`, `prepareLocalManifest`) share ONE
- * module, so the slot order and the refusals cannot disagree. Every fixture
+ * The build workspace adapter — the half the image build runs (the scope
+ * routes, the admission check, the burn) and the half the host runs (the
+ * private-scope record, `.npmrc` checks) share ONE module. Every fixture
  * lives in a mkdtemp sandbox; nothing here touches the repository or a home.
  */
 
@@ -44,330 +32,6 @@ function writeJson(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 }
-
-/** A build stage fixture: ws/ (manifests), slots/<n>/ (the named contexts), out/. */
-function stageFixture(root: string, deps: Record<string, string>): { ws: string; slots: string; out: string } {
-  const ws = join(root, 'ws');
-  writeJson(join(ws, 'neuralis', 'package.json'), { name: 'neuralis', dependencies: { react: '19.3.0', ...deps } });
-  writeJson(join(ws, 'packages', 'package-system', 'package.json'), { name: '@neuralis/package-system' });
-  writeFileSync(join(ws, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n  - 'neuralis'\n\noverrides:\n  react: 19.3.0\n");
-  return { ws, slots: join(root, 'slots'), out: join(root, 'out') };
-}
-
-function runStage(f: { ws: string; slots: string; out: string }) {
-  return spawnSync(process.execPath, [SCRIPT, 'stage', f.ws, f.slots, f.out], { encoding: 'utf8' });
-}
-
-describe('slot order and directory names — one derivation for host and builder', () => {
-  it('lists only file:/link: deps, sorted by name, tarballs told apart by extension', () => {
-    expect(
-      listLocalSources({ dependencies: { zod: '^4', '@zed/b': 'file:/x/b', '@acme/a': 'link:/x/a', c: 'file:/t/c-1.0.0.tgz' } }),
-    ).toEqual([
-      { name: '@acme/a', spec: 'link:/x/a', path: '/x/a', kind: 'dir' },
-      { name: '@zed/b', spec: 'file:/x/b', path: '/x/b', kind: 'dir' },
-      { name: 'c', spec: 'file:/t/c-1.0.0.tgz', path: '/t/c-1.0.0.tgz', kind: 'tgz' },
-    ]);
-  });
-
-  it('a scoped name becomes a space-free directory name', () => {
-    expect(localSourceDirName('@acme/widget')).toBe('acme__widget');
-    expect(localSourceDirName('plain')).toBe('plain');
-  });
-
-  it('refuses more sources than the Dockerfile has slots, naming the bound', () => {
-    const root = sandbox();
-    try {
-      const deps: Record<string, string> = {};
-      for (let i = 0; i <= LOCAL_SOURCE_SLOTS; i += 1) {
-        mkdirSync(join(root, `p${i}`));
-        deps[`p${i}`] = `file:${join(root, `p${i}`)}`;
-      }
-      const plan = planLocalSources({ dependencies: deps }, root);
-      expect(plan.errors.join('\n')).toMatch(new RegExp(`at most ${LOCAL_SOURCE_SLOTS}`));
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('a tarball context is its folder (the file is picked by name); a folder context is its realpath', () => {
-    const root = sandbox();
-    try {
-      mkdirSync(join(root, 'real pkg'));
-      symlinkSync(join(root, 'real pkg'), join(root, 'linked'));
-      writeFileSync(join(root, 'x-1.0.0.tgz'), '');
-      const plan = planLocalSources(
-        { dependencies: { a: `file:${join(root, 'linked')}`, b: `file:${join(root, 'x-1.0.0.tgz')}` } },
-        root,
-      );
-      expect(plan.errors).toEqual([]);
-      expect(plan.sources.map((s) => [s.name, s.contextDir, s.fileName ?? null])).toEqual([
-        ['a', join(root, 'real pkg'), null],
-        ['b', root, 'x-1.0.0.tgz'],
-      ]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('prepareLocalManifest — the local package build contract', () => {
-  const registered = new Map([['/host/pair-b', 'acme__pair-b']]);
-
-  it('rewrites a spec that names ANOTHER registered local package to its build sibling', () => {
-    const { manifest, problems } = prepareLocalManifest(
-      { name: '@acme/pair-a', scripts: { build: 'tsc' }, dependencies: { '@acme/pair-b': 'file:../pair-b' } },
-      { name: '@acme/pair-a', kind: 'dir', hostPackageDir: '/host/pair-a', registered },
-    );
-    expect(problems).toEqual([]);
-    expect(manifest.dependencies['@acme/pair-b']).toBe('file:../acme__pair-b');
-  });
-
-  it('refuses the escaping link: devDependency (the shape pnpm accepts silently), naming package, field and spec', () => {
-    const { problems } = prepareLocalManifest(
-      {
-        name: '@acme/widget',
-        scripts: { build: 'tsc' },
-        devDependencies: { '@neuralis/agent-core': 'link:../Neuralis/packages/agent-core' },
-      },
-      { name: '@acme/widget', kind: 'dir', hostPackageDir: '/host/acme-widget', registered },
-    );
-    expect(problems).toHaveLength(1);
-    expect(problems[0]).toContain('@acme/widget: devDependencies["@neuralis/agent-core"] = "link:../Neuralis/packages/agent-core" points outside the package');
-  });
-
-  it('a spec INSIDE the package is left alone', () => {
-    const { problems } = prepareLocalManifest(
-      { name: 'p', scripts: { build: 'x' }, dependencies: { inner: 'file:./vendor/inner' } },
-      { name: 'p', kind: 'dir', hostPackageDir: '/host/p', registered },
-    );
-    expect(problems).toEqual([]);
-  });
-
-  it('a folder needs `build`, and `build:ui` when it declares app.module; a tarball arrives built', () => {
-    const app = { neuralis: { app: { module: { entry: 'dist/app/host.js' } } } };
-    expect(prepareLocalManifest({ name: 'p', ...app }, { name: 'p', kind: 'dir', hostPackageDir: '/h/p', registered }).problems)
-      .toEqual(['p: package.json declares no "build" script', 'p: declares neuralis.app.module but no "build:ui" script (neuralis-build ui)']);
-    expect(prepareLocalManifest({ name: 'p', ...app }, { name: 'p', kind: 'tgz', hostPackageDir: '/h', registered }).problems).toEqual([]);
-  });
-
-  it('a name mismatch is named', () => {
-    expect(prepareLocalManifest({ name: 'other' }, { name: 'p', kind: 'tgz', hostPackageDir: '/h', registered }).problems)
-      .toEqual(['p: its package.json is named "other"']);
-  });
-});
-
-describe('host-side checks pkg add runs', () => {
-  it('names every first-level runtime folder `files` does not list', () => {
-    const root = sandbox();
-    try {
-      for (const d of ['dist', 'skills', 'app', 'src']) mkdirSync(join(root, d));
-      expect(filesWhitelistProblems({ files: ['dist'] }, root)).toEqual([
-        'ships a "app/" folder that `files` does not list — its contributions would be missing from an install',
-        'ships a "skills/" folder that `files` does not list — its contributions would be missing from an install',
-      ]);
-      expect(filesWhitelistProblems({ files: ['dist', 'app', 'skills/**'] }, root)).toEqual([]);
-      expect(filesWhitelistProblems({}, root)[0]).toMatch(/no `files` whitelist/);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('an .npmrc carries scope lines only', () => {
-    expect(npmrcProblems('@acme:registry=http://r/\n//r/:_authToken=x\n')).toEqual([]);
-    expect(npmrcProblems('registry=http://r/\n@acme:registry=http://r/\n')).toEqual([
-      'carries a default `registry=` line — use `@<scope>:registry=<url>` lines only',
-    ]);
-    expect(npmrcProblems('//r/:_authToken=x\n')).toEqual(['carries no `@<scope>:registry=<url>` line']);
-  });
-});
-
-describe('the lock check and the workspace glob', () => {
-  it('every tracked packages/snapshots line must survive the local resolve (a moved version is a lost line)', () => {
-    const tracked = 'packages:\n  a@1.0.0:\n    resolution: x\n  b@2.0.0:\n';
-    expect(lostLockLines(tracked, `${tracked}  c@3.0.0:\n`)).toEqual([]);
-    expect(lostLockLines(tracked, 'packages:\n  a@1.0.1:\n    resolution: x\n  b@2.0.0:\n')).toEqual(['  a@1.0.0:']);
-  });
-
-  it('a local package making an optional-only snapshot required moves no version; a moved one still fails', () => {
-    const tracked = 'snapshots:\n  a@1.0.0:\n    optional: true\n\n  b@2.0.0: {}\n';
-    expect(lostLockLines(tracked, 'snapshots:\n  a@1.0.0: {}\n\n  b@2.0.0: {}\n')).toEqual([]);
-    expect(lostLockLines(tracked, 'snapshots:\n  a@1.0.1: {}\n\n  b@2.0.0: {}\n')).toEqual(['  a@1.0.0:']);
-  });
-
-  /** A lock text with one importer block per entry: [importer, [dep, specifier, version][]]. */
-  function lock(importers: Array<[string, Array<[string, string, string]>]>, tail = 'packages: {}\n'): string {
-    let out = 'importers:\n';
-    for (const [importer, deps] of importers) {
-      if (deps.length === 0) {
-        out += `  ${importer}: {}\n`;
-        continue;
-      }
-      out += `  ${importer}:\n    dependencies:\n`;
-      for (const [dep, specifier, version] of deps) {
-        out += `      ${dep.startsWith('@') ? `'${dep}'` : dep}:\n        specifier: ${specifier}\n        version: ${version}\n`;
-      }
-    }
-    return out + tail;
-  }
-
-  it('compares importer entries on versions, not peer contexts: a widened suffix passes, a moved version inside one does not', () => {
-    // Measured on the real graph: a local package bringing jiti/tsx into the
-    // graph widens vite's peer suffix in tracked importers — no version moves.
-    const tracked = lock([['packages/a', [['vitest', '^5.0.1', '5.0.3(vite@8.3.1(esbuild@0.28.2))']]]]);
-    const widened = tracked.replace('(esbuild@0.28.2))', '(esbuild@0.28.2)(jiti@2.7.0))');
-    expect(importerLockDrift(tracked, widened, new Set())).toEqual({ moved: [], unlocked: [] });
-    expect(importerLockDrift(tracked, tracked.replace('version: 5.0.3(', 'version: 5.0.4('), new Set()).moved).toEqual([
-      'packages/a › dependencies › vitest: ^5.0.1 5.0.3 → ^5.0.1 5.0.4',
-    ]);
-  });
-
-  it('a version moved in one importer is not masked by the same line added in another (per-entry, not a multiset)', () => {
-    const tracked = lock([
-      ['neuralis', [['foo', '^1.0.0', '1.0.0']]],
-      ['packages/a', [['bar', '^1.0.0', '1.0.0']]],
-    ]);
-    const current = lock([
-      ['local/acme__x', [['baz', '^1.0.0', '1.0.0']]],
-      ['neuralis', [['foo', '^1.0.0', '1.1.0']]],
-      ['packages/a', [['bar', '^1.0.0', '1.0.0']]],
-    ]);
-    expect(importerLockDrift(tracked, current, new Set())).toEqual({
-      moved: ['neuralis › dependencies › foo: ^1.0.0 1.0.0 → ^1.0.0 1.1.0'],
-      unlocked: [],
-    });
-  });
-
-  it('a registry dependency the tracked lock does not carry is named in EVERY importer the build holds, never in a local package', () => {
-    const tracked = lock([
-      ['neuralis', [['react', '19.3.0', '19.3.0']]],
-      ['packages/a', []],
-      ['packages/b', [['zod', '^4.0.0', '4.6.5']]],
-    ]);
-    const current = lock([
-      ['local/acme__local', [['left-pad', '1.3.0', '1.3.0']]],
-      ['neuralis', [['@acme/local', 'file:../local/acme__local', 'file:local/acme__local'], ['@acme/unlocked', '1.0.0', '1.0.0'], ['react', '19.3.0', '19.3.0']]],
-      ['packages/a', [['@acme/added-to-a', '^2.0.0', '2.0.0']]],
-      ['packages/b', [['is-odd', '^3.0.0', '3.0.1'], ['zod', '^4.0.0', '4.6.5']]],
-    ]);
-    expect(importerLockDrift(tracked, current, new Set(['@acme/local']))).toEqual({
-      moved: [],
-      unlocked: [
-        'neuralis › dependencies › @acme/unlocked',
-        'packages/a › dependencies › @acme/added-to-a',
-        'packages/b › dependencies › is-odd',
-      ],
-    });
-    expect(importerLockDrift(tracked, tracked, new Set())).toEqual({ moved: [], unlocked: [] });
-  });
-
-  it('an importer the build workspace does not hold is not compared (any non-frozen install prunes it)', () => {
-    const tracked = lock([
-      ['create-neuralis', [['vitest', '^5.0.1', '5.0.3']]],
-      ['packages/a', [['zod', '^4.0.0', '4.6.5']]],
-    ]);
-    const current = lock([['packages/a', [['zod', '^4.0.0', '4.6.5']]]]);
-    expect(importerLockDrift(tracked, current, new Set(), (importer) => importer !== 'create-neuralis')).toEqual({ moved: [], unlocked: [] });
-    expect(importerLockDrift(tracked, current, new Set()).moved).toEqual(['create-neuralis › dependencies › vitest: ^5.0.1 5.0.3 → (gone)']);
-  });
-
-  it('adds the local/* member glob exactly once, first in the list', () => {
-    const next = withLocalMemberGlob("packages:\n  - 'packages/*'\n");
-    expect(next).toBe("packages:\n  - 'local/*'\n  - 'packages/*'\n");
-    expect(() => withLocalMemberGlob('overrides:\n  a: 1\n')).toThrow(/no top-level `packages:`/);
-  });
-});
-
-describe('stage — what the Dockerfile runs over the named contexts', () => {
-  it('no local package: the host manifest and the workspace file pass through untouched', () => {
-    const root = sandbox();
-    try {
-      const f = stageFixture(root, {});
-      const res = runStage(f);
-      expect(res.status, res.stderr).toBe(0);
-      expect(readFileSync(join(f.out, 'pnpm-workspace.yaml'), 'utf8')).toBe(readFileSync(join(f.ws, 'pnpm-workspace.yaml'), 'utf8'));
-      expect(JSON.parse(readFileSync(join(f.out, 'neuralis', 'package.json'), 'utf8')).dependencies).toEqual({ react: '19.3.0' });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('a folder joins as a member at local/<dir>, its node_modules/.git/build output dropped; the host spec points there', () => {
-    const root = sandbox();
-    try {
-      const f = stageFixture(root, { '@acme/probe': 'file:/home/op/acme probe' });
-      const slot = join(f.slots, '0');
-      writeJson(join(slot, 'package.json'), { name: '@acme/probe', scripts: { build: 'tsc' } });
-      writeFileSync(join(slot, 'index.ts'), 'export {}');
-      mkdirSync(join(slot, 'node_modules', 'x'), { recursive: true });
-      mkdirSync(join(slot, '.git'), { recursive: true });
-      mkdirSync(join(slot, 'dist'), { recursive: true });
-      writeFileSync(join(slot, 'dist', 'deleted-source.js'), 'stale');
-      writeFileSync(join(slot, 'tsconfig.tsbuildinfo'), '{}');
-      const res = runStage(f);
-      expect(res.status, res.stderr).toBe(0);
-      const member = join(f.out, 'local', 'acme__probe');
-      expect(existsSync(join(member, 'index.ts'))).toBe(true);
-      expect(existsSync(join(member, 'node_modules'))).toBe(false);
-      expect(existsSync(join(member, '.git'))).toBe(false);
-      expect(existsSync(join(member, 'dist'))).toBe(false);
-      expect(existsSync(join(member, 'tsconfig.tsbuildinfo'))).toBe(false);
-      expect(existsSync(join(f.out, 'local-manifests', 'local', 'acme__probe', 'package.json'))).toBe(true);
-      expect(JSON.parse(readFileSync(join(f.out, 'neuralis', 'package.json'), 'utf8')).dependencies['@acme/probe']).toBe(
-        'file:../local/acme__probe',
-      );
-      expect(readFileSync(join(f.out, 'pnpm-workspace.yaml'), 'utf8')).toMatch(/^packages:\n {2}- 'local\/\*'\n/);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('a tarball is kept as local-tgz/<dir>.tgz (prebuilt, never a member) after its name is checked', () => {
-    const root = sandbox();
-    try {
-      const f = stageFixture(root, { 'plain-probe': 'file:/home/op/dl/plain-probe-1.0.0.tgz' });
-      const pack = join(root, 'pack', 'package');
-      writeJson(join(pack, 'package.json'), { name: 'plain-probe', version: '1.0.0' });
-      mkdirSync(join(f.slots, '0'), { recursive: true });
-      const tar = spawnSync('tar', ['-czf', join(f.slots, '0', 'plain-probe-1.0.0.tgz'), '-C', join(root, 'pack'), 'package']);
-      expect(tar.status).toBe(0);
-      const res = runStage(f);
-      expect(res.status, res.stderr).toBe(0);
-      expect(existsSync(join(f.out, 'local-tgz', 'plain-probe.tgz'))).toBe(true);
-      expect(JSON.parse(readFileSync(join(f.out, 'neuralis', 'package.json'), 'utf8')).dependencies['plain-probe']).toBe(
-        'file:../local-tgz/plain-probe.tgz',
-      );
-      // No member was added, so the workspace file is the tracked one.
-      expect(readFileSync(join(f.out, 'pnpm-workspace.yaml'), 'utf8')).not.toContain("'local/*'");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses — exit 1, every package and spec named — an escaping link, a missing context, an escaping symlink', () => {
-    const root = sandbox();
-    try {
-      const f = stageFixture(root, {
-        '@acme/escapes': 'file:/home/op/escapes',
-        '@acme/missing': 'file:/home/op/missing',
-        '@acme/symlinked': 'file:/home/op/symlinked',
-      });
-      writeJson(join(f.slots, '0', 'package.json'), {
-        name: '@acme/escapes',
-        scripts: { build: 'tsc' },
-        devDependencies: { '@neuralis/agent-core': 'link:../Neuralis/packages/agent-core' },
-      });
-      writeJson(join(f.slots, '2', 'package.json'), { name: '@acme/symlinked', scripts: { build: 'tsc' } });
-      symlinkSync('/etc/hostname', join(f.slots, '2', 'outside'));
-      const res = runStage(f);
-      expect(res.status).toBe(1);
-      expect(res.stderr).toContain('devDependencies["@neuralis/agent-core"] = "link:../Neuralis/packages/agent-core" points outside the package');
-      expect(res.stderr).toContain('@acme/missing: the build received no context for file:/home/op/missing — run neuralis rebuild');
-      expect(res.stderr).toContain('@acme/symlinked: symlink(s) leave the package and would dangle in the build: outside');
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
 
 describe('ui-compat — the after-deploy check speaks the host table\'s vocabulary', () => {
   it('a missing record is not-built, an unreadable one is shared-imports-unreadable, an entry without the install export is no-install-export, a current one passes', () => {
@@ -398,122 +62,6 @@ describe('ui-compat — the after-deploy check speaks the host table\'s vocabula
         { packageId: '@acme/noinstall', reason: 'no-install-export' },
         { packageId: '@acme/unbuilt', reason: 'not-built' },
       ]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('the kept build lock — refused when a tarball it pins changed under the same staged path', () => {
-  const sha512 = (bytes: Buffer | string): string => `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
-  const lockWith = (integrity: string): string =>
-    "lockfileVersion: '9.0'\n\npackages:\n\n" +
-    `  '@acme/probe-tgz@file:local-tgz/acme__probe-tgz.tgz':\n    resolution: {integrity: ${integrity}, tarball: file:local-tgz/acme__probe-tgz.tgz}\n    version: 1.0.0\n\n` +
-    "  '@acme/probe@file:local/acme__probe':\n    resolution: {directory: local/acme__probe, type: directory}\n";
-
-  function fixture(staged: string, pinned: string) {
-    const root = sandbox();
-    const ws = join(root, 'ws');
-    mkdirSync(join(ws, 'local-tgz'), { recursive: true });
-    writeFileSync(join(ws, 'local-tgz', 'acme__probe-tgz.tgz'), staged);
-    const tracked = join(root, 'tracked.yaml');
-    writeFileSync(tracked, 'lockfileVersion: 9.0\n');
-    const buildlock = join(root, 'buildlock');
-    mkdirSync(buildlock, { recursive: true });
-    writeFileSync(join(buildlock, 'pnpm-lock.yaml'), lockWith(sha512(pinned)));
-    writeFileSync(join(buildlock, 'tracked-lock.sha256'), `${createHash('sha256').update('lockfileVersion: 9.0\n').digest('hex')}\n`);
-    return { root, ws, tracked, buildlock };
-  }
-
-  it('the same bytes: the lock fits (exit 0)', () => {
-    const f = fixture('v1-bytes', 'v1-bytes');
-    try {
-      expect(staleLockedTarballs(lockWith(sha512('v1-bytes')), f.ws)).toEqual([]);
-      const res = spawnSync(process.execPath, [SCRIPT, 'lock-base', f.buildlock, f.tracked, f.ws], { encoding: 'utf8' });
-      expect(res.status, res.stdout + res.stderr).toBe(0);
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
-  });
-
-  it('a repacked tarball on the same path: the lock does NOT fit (exit 1, the tarball named) — a fresh resolve, never ERR_PNPM_TARBALL_INTEGRITY', () => {
-    const f = fixture('v2-bytes', 'v1-bytes');
-    try {
-      const stale = staleLockedTarballs(readFileSync(join(f.buildlock, 'pnpm-lock.yaml'), 'utf8'), f.ws);
-      expect(stale).toHaveLength(1);
-      expect(stale[0]).toMatch(/^local-tgz\/acme__probe-tgz\.tgz: /);
-      const res = spawnSync(process.execPath, [SCRIPT, 'lock-base', f.buildlock, f.tracked, f.ws], { encoding: 'utf8' });
-      expect(res.status).toBe(1);
-      expect(res.stdout).toContain('local-tgz/acme__probe-tgz.tgz');
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
-  });
-
-  it('a folder member is never judged here: a directory resolution carries no integrity (the install re-reads its package.json)', () => {
-    const f = fixture('v1-bytes', 'v1-bytes');
-    try {
-      mkdirSync(join(f.ws, 'local', 'acme__probe'), { recursive: true });
-      writeJson(join(f.ws, 'local', 'acme__probe', 'package.json'), { name: '@acme/probe', dependencies: { changed: '2.0.0' } });
-      expect(staleLockedTarballs(readFileSync(join(f.buildlock, 'pnpm-lock.yaml'), 'utf8'), f.ws)).toEqual([]);
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('the kept build lock — refused when it was resolved for another set of local packages', () => {
-  /** A kept lock in the real importer shape (the live kept lock: members `link:`, locals `file:local/…`). */
-  const keptLock = (locals: string[]): string => {
-    const lines = ["lockfileVersion: '9.0'", '', 'importers:', '', '  .: {}', '', '  neuralis:', '    dependencies:'];
-    for (const dir of locals) lines.push(`      '@acme/${dir}':`, `        specifier: file:../local/${dir}`, `        version: file:local/${dir}(react@19.3.0)`);
-    for (const dir of locals) lines.push('', `  local/${dir}:`, '    dependencies:', "      '@acme/reg-probe':", '        specifier: 1.0.1', '        version: 1.0.1');
-    return `${lines.join('\n')}\n`;
-  };
-  const tracked = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  neuralis: {}\n\n  create-neuralis: {}\n";
-
-  function ws(locals: string[]): string {
-    const root = sandbox();
-    writeJson(join(root, 'package.json'), { name: 'root' });
-    writeJson(join(root, 'neuralis', 'package.json'), {
-      name: 'neuralis', dependencies: Object.fromEntries(locals.map((d) => [`@acme/${d}`, `file:../local/${d}`])),
-    });
-    for (const d of locals) writeJson(join(root, 'local', d, 'package.json'), { name: `@acme/${d}` });
-    return root;
-  }
-
-  it('a local package removed since: its importer is still in the lock — does NOT fit (exit 1, the importer named), a fresh resolve drops it', () => {
-    const root = ws(['company']);
-    try {
-      expect(lockImporterMismatch(keptLock(['company', 'probe']), tracked, root)).toEqual([
-        'it holds importer(s) this build does not: local/probe',
-        'its host importer names the local package(s) [@acme/company, @acme/probe], the host registers [@acme/company]',
-      ]);
-      const buildlock = join(root, 'buildlock');
-      mkdirSync(buildlock);
-      writeFileSync(join(buildlock, 'pnpm-lock.yaml'), keptLock(['company', 'probe']));
-      writeFileSync(join(root, 'tracked.yaml'), tracked);
-      writeFileSync(join(buildlock, 'tracked-lock.sha256'), `${createHash('sha256').update(tracked).digest('hex')}\n`);
-      const res = spawnSync(process.execPath, [SCRIPT, 'lock-base', buildlock, join(root, 'tracked.yaml'), root], { encoding: 'utf8' });
-      expect(res.status).toBe(1);
-      expect(res.stdout).toContain('local/probe');
-      // control: the same lock over the workspace it was resolved for fits
-      writeFileSync(join(buildlock, 'pnpm-lock.yaml'), keptLock(['company']));
-      const fits = spawnSync(process.execPath, [SCRIPT, 'lock-base', buildlock, join(root, 'tracked.yaml'), root], { encoding: 'utf8' });
-      expect(fits.status, fits.stdout + fits.stderr).toBe(0);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('a local package added since does not fit either; a tracked importer the build does not hold is not expected', () => {
-    const root = ws(['company', 'probe']);
-    try {
-      expect(lockImporterMismatch(keptLock(['company']), tracked, root)).toEqual([
-        'this build holds importer(s) it does not: local/probe',
-        'its host importer names the local package(s) [@acme/company], the host registers [@acme/company, @acme/probe]',
-      ]);
-      expect(lockImporterMismatch(keptLock(['company', 'probe']), tracked, root)).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -559,8 +107,7 @@ describe('a private scope is never asked of the public registry', () => {
     try {
       writeJson(join(root, 'ws', 'neuralis', 'package.json'), host);
       mkdirSync(join(root, 'buildlock'));
-      writeFileSync(join(root, 'buildlock', 'pnpm-lock.yaml'), lock);
-      writeFileSync(join(root, 'tracked.yaml'), "lockfileVersion: '9.0'\n");
+      writeFileSync(join(root, 'tracked.yaml'), lock);
       const args = [SCRIPT, 'scope-routes', join(root, 'buildlock'), join(root, 'tracked.yaml'), join(root, 'ws')];
       const refused = spawnSync(process.execPath, [...args, join(root, 'absent-npmrc')], { encoding: 'utf8' });
       expect(refused.status).toBe(1);
@@ -635,33 +182,24 @@ describe('the private-scope record — a scope once seen private stays private a
     expect(unroutedPrivateScopes({ ...input, record, manifests: [{ dependencies: { react: '19.3.0' } }] })).toEqual([]);
   });
 
-  function scopeFixture(root: string, opts: { record?: string; tgz?: boolean }): string[] {
-    writeJson(join(root, 'ws', 'neuralis', 'package.json'), opts.tgz
-      ? { dependencies: { '@acme/probe-tgz': 'file:../local-tgz/acme__probe-tgz.tgz', react: '19.3.0' } }
-      : host);
-    if (opts.tgz) {
-      writeJson(join(root, 'pack', 'package', 'package.json'), { ...probe, name: '@acme/probe-tgz' });
-      mkdirSync(join(root, 'ws', 'local-tgz'), { recursive: true });
-      expect(spawnSync('tar', ['-czf', join(root, 'ws', 'local-tgz', 'acme__probe-tgz.tgz'), '-C', join(root, 'pack'), 'package']).status).toBe(0);
-    } else {
-      writeJson(join(root, 'ws', 'local', 'acme__probe', 'package.json'), probe);
-    }
+  /** The image build's own inputs: the host manifest reaching the scope, the tracked lock (pruned), the record beside it. */
+  function scopeFixture(root: string, opts: { record?: string }): string[] {
+    writeJson(join(root, 'ws', 'neuralis', 'package.json'), { dependencies: { '@acme/reg-probe': '1.0.1', react: '19.3.0' } });
     mkdirSync(join(root, 'buildlock'));
-    writeFileSync(join(root, 'buildlock', 'pnpm-lock.yaml'), prunedLock);
     if (opts.record !== undefined) writeFileSync(join(root, 'buildlock', PRIVATE_SCOPES_FILE), opts.record);
-    writeFileSync(join(root, 'tracked.yaml'), "lockfileVersion: '9.0'\n");
+    writeFileSync(join(root, 'tracked.yaml'), prunedLock);
     return [SCRIPT, 'scope-routes', join(root, 'buildlock'), join(root, 'tracked.yaml'), join(root, 'ws')];
   }
   const RECORD = `${JSON.stringify({ scopes: { '@acme': { origins: ['http://host.docker.internal:4873'], firstSeen: 'x' } } })}\n`;
 
-  it('the builder subcommand: a folder re-registered after the clean-up bake is refused before pnpm runs (record beside the pruned lock); routed, it passes', () => {
+  it('the builder subcommand: a recorded scope the build reaches is refused before pnpm runs although the lock no longer shows it; routed, it passes', () => {
     const root = sandbox();
     try {
       const args = scopeFixture(root, { record: RECORD });
       const refused = spawnSync(process.execPath, [...args, join(root, 'absent-npmrc')], { encoding: 'utf8' });
       expect(refused.status).toBe(1);
       expect(refused.stderr).toContain('@acme (@acme/reg-probe) is served by http://host.docker.internal:4873');
-      expect(refused.stderr).toContain(`delete its entry from <NEURALIS_HOME>/build/${PRIVATE_SCOPES_FILE}`);
+      expect(refused.stderr).toContain(`delete its entry from <NEURALIS_HOME>/app/config/${PRIVATE_SCOPES_FILE}`);
       writeFileSync(join(root, 'npmrc'), routed);
       const ok = spawnSync(process.execPath, [...args, join(root, 'npmrc')], { encoding: 'utf8' });
       expect([ok.status, ok.stdout + ok.stderr]).toEqual([0, '']);
@@ -681,14 +219,10 @@ describe('the private-scope record — a scope once seen private stays private a
     }
   });
 
-  it("a TARBALL's own dependencies are read from inside it; an unreadable record refuses the build, naming the file", () => {
+  it('an unreadable record refuses the build, naming the file', () => {
     const root = sandbox();
     try {
-      const args = scopeFixture(root, { record: RECORD, tgz: true });
-      const refused = spawnSync(process.execPath, [...args, join(root, 'absent-npmrc')], { encoding: 'utf8' });
-      expect(refused.status).toBe(1);
-      expect(refused.stderr).toContain('@acme (@acme/reg-probe) is served by');
-      writeFileSync(join(root, 'buildlock', PRIVATE_SCOPES_FILE), '{"scopes": [');
+      const args = scopeFixture(root, { record: '{"scopes": [' });
       const broken = spawnSync(process.execPath, [...args, join(root, 'absent-npmrc')], { encoding: 'utf8' });
       expect(broken.status).toBe(1);
       expect(broken.stderr).toContain(`private-scope record ${join(root, 'buildlock', PRIVATE_SCOPES_FILE)} cannot be read`);
@@ -940,7 +474,7 @@ describe('validate — the runtime provider\'s admission predicate after deploy'
   });
 });
 
-describe('operator-install — the npm install folder\'s derived image layer', () => {
+describe('operator-install — the burn: the install record\'s pinned packages over the image', () => {
   type Call = { cmd: string; args: string[]; cwd: string };
   const IMAGE_KERNEL = '{"name":"@neuralis/package-system","version":"0.2.0"}\n';
   const HOST_MANIFEST = '{\n  "name": "neuralis",\n  "dependencies": {\n    "@neuralis/agent-core": "0.2.0"\n  }\n}\n';
@@ -975,7 +509,7 @@ describe('operator-install — the npm install folder\'s derived image layer', (
     };
   }
 
-  const withOperators = (ctx: string, deps: Record<string, string>) => writeFileSync(join(ctx, 'operator.json'), JSON.stringify({ dependencies: deps }));
+  const withOperators = (ctx: string, deps: Record<string, string>, pins: Record<string, string> = {}) => writeFileSync(join(ctx, 'burn.json'), JSON.stringify({ dependencies: deps, pins, skipped: [] }));
 
   it('installs into its own root, links each package where discovery looks, adds its line, and leaves every @neuralis manifest byte-equal', async () => {
     const { operatorInstall, neuralisManifestDigests } = await import('../build-workspace.mjs');
@@ -986,7 +520,7 @@ describe('operator-install — the npm install folder\'s derived image layer', (
     operatorInstall(ctx, host, '', fakeNpm(calls));
     expect(calls.map((c) => c.cwd)).toEqual([join(host, '_operator')]);
     expect(calls.every((c) => c.cwd !== host)).toBe(true);
-    expect(calls[0]!.args).toEqual(expect.arrayContaining(['install', '--omit=dev', '--legacy-peer-deps', '--min-release-age=1']));
+    expect(calls[0]!.args).toEqual(expect.arrayContaining(['install', '--omit=dev', '--legacy-peer-deps', '--install-strategy=nested', '--min-release-age=1']));
     expect(readdirSync(join(host, 'node_modules', '@acme'))).toEqual(['x']);
     expect(readFileSync(join(host, 'node_modules', '@acme', 'x', 'package.json'), 'utf8')).toContain('"@acme/x"');
     const manifest = readFileSync(join(host, 'package.json'), 'utf8');
@@ -1027,7 +561,7 @@ describe('operator-install — the npm install folder\'s derived image layer', (
     mkdirSync(join(ctx, 'buildlock'));
     writeFileSync(join(ctx, 'buildlock', PRIVATE_SCOPES_FILE), JSON.stringify({ scopes: { '@corp': { origins: ['https://npm.corp.example'], firstSeen: '2026-10-01T00:00:00.000Z' } } }));
     const calls: Call[] = [];
-    expect(() => operatorInstall(ctx, host, '', fakeNpm(calls))).toThrow(/@corp .*npm\.corp\.example[\s\S]*@neuralis\/agent-core is part of the release image/);
+    expect(() => operatorInstall(ctx, host, '', fakeNpm(calls))).toThrow(/@corp .*npm\.corp\.example[\s\S]*@neuralis\/agent-core is part of the release image .*neuralis package remove/);
     expect(calls).toEqual([]);
     // The routed twin: the scope's route is in the secret, so it installs, with the release-age floor lifted for that scope only.
     withOperators(ctx, { '@acme/x': '1.0.0' });
@@ -1037,62 +571,196 @@ describe('operator-install — the npm install folder\'s derived image layer', (
     expect(calls[0]!.args).toContain('--min-release-age-exclude=@corp/*');
   });
 
-  it('a local tarball installs from its slot, by the listLocalSources order the compose contexts use', async () => {
-    const { operatorInstall } = await import('../build-workspace.mjs');
+  /** npm's lock beside the install, as npm writes one: `extra` lays out the tree, then the lock names each package's integrity. */
+  const locking = (integrity: Record<string, string>) => (root: string) => writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3,
+    packages: Object.fromEntries(Object.entries(integrity).map(([name, sri]) => [`node_modules/${name}`, { version: '1.0.0', integrity: sri }])),
+  }));
+  const SRI_A = `sha512-${Buffer.alloc(64, 1).toString('base64')}`;
+  const SRI_B = `sha512-${Buffer.alloc(64, 2).toString('base64')}`;
+
+  /** A stored tree under `<ctx>/trees/<dir>` as the record's store folder holds it: its manifest, a peer link to the host's copy, a nested dependency. */
+  const storedTree = (ctx: string, name: string, dir: string, extra: Record<string, unknown> = {}): string => {
+    const tree = join(ctx, 'trees', ...dir.split('/'));
+    mkdirSync(join(tree, 'node_modules', 'left-pad'), { recursive: true });
+    writeFileSync(join(tree, 'package.json'), JSON.stringify({ name, version: '1.0.0', peerDependencies: { react: '*' }, ...extra }));
+    writeFileSync(join(tree, 'node_modules', 'left-pad', 'package.json'), '{"name":"left-pad"}');
+    symlinkSync('/host/node_modules/react', join(tree, 'node_modules', 'react'));
+    return tree;
+  };
+  const withTrees = (ctx: string, deps: Record<string, string>, trees: Record<string, string>, hashes: Record<string, string>) => writeFileSync(join(ctx, 'burn.json'), JSON.stringify({ dependencies: deps, pins: {}, trees, hashes, skipped: [] }));
+
+  it('a stored tree is copied, its peer links dropped, its hash checked against the approval, and only rebuilt in place (its install scripts) — npm never installs into it; burned.json names it with that hash', async () => {
+    const { operatorInstall, treeContentHash } = await import('../build-workspace.mjs');
     const { ctx, host } = image();
-    withOperators(ctx, { '@acme/t': 'file:/home/op/packs/acme-t-1.0.0.tgz', '@acme/x': '1.0.0' });
-    mkdirSync(join(ctx, 'slots', '0'), { recursive: true });
-    writeFileSync(join(ctx, 'slots', '0', 'acme-t-1.0.0.tgz'), 'tgz');
-    let written: Record<string, string> = {};
-    operatorInstall(ctx, host, '', fakeNpm([], (root) => { written = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).dependencies; }));
-    expect(written).toEqual({ '@acme/t': `file:${join(ctx, 'slots', '0', 'acme-t-1.0.0.tgz')}`, '@acme/x': '1.0.0' });
+    const tree = storedTree(ctx, '@acme/t', 'local/@acme/t/1.0.0', { scripts: { install: 'node build.js' } });
+    const approved = (() => { const copy = join(ctx, '..', 'approved'); cpSync(tree, copy, { recursive: true, verbatimSymlinks: true }); rmSync(join(copy, 'node_modules', 'react')); return treeContentHash(copy); })();
+    withTrees(ctx, { '@acme/x': '1.0.0' }, { '@acme/t': 'local/@acme/t/1.0.0' }, { '@acme/t': approved });
+    const calls: Call[] = [];
+    operatorInstall(ctx, host, '', fakeNpm(calls, locking({ '@acme/x': SRI_B })));
+    const copied = join(host, '_operator', 'trees', '@acme', 't');
+    expect(calls.map((c) => [c.args[0], c.cwd])).toEqual([['install', join(host, '_operator')], ['rebuild', copied]]);
+    expect(existsSync(join(copied, 'node_modules', 'react'))).toBe(false);
+    const report = JSON.parse(readFileSync(join(host, '_runtime', 'build', 'burned.json'), 'utf8'));
+    expect(report.burned).toEqual([
+      { name: '@acme/t', version: '1.0.0', contentHash: approved, fromTree: true },
+      { name: '@acme/x', version: '1.0.0', integrity: SRI_B, contentHash: treeContentHash(join(host, '_operator', 'node_modules', '@acme', 'x')) },
+    ]);
+    expect(readlinkSync(join(host, 'node_modules', '@acme', 't'))).toBe(join('..', '..', '_operator', 'trees', '@acme', 't'));
+    // The store folder itself is never written.
+    expect(lstatSync(join(tree, 'node_modules', 'react')).isSymbolicLink()).toBe(true);
   });
 
-  it('a local folder is built in its own copy by npm — its host node_modules dropped, the image kernel as its peer — then packed and installed packed', async () => {
+  it('no file a stored tree ships steers npm: its root .npmrc and shrinkwrap leave the burned set its stored node_modules; a tree with no install script runs no npm, a scripted one only rebuilds with its .npmrc held aside', async () => {
+    const { operatorInstall, treeContentHash, treeInstallScripts } = await import('../build-workspace.mjs');
+    const { ctx, host } = image();
+    const ship = (name: string, dir: string, extra: Record<string, unknown> = {}): string => {
+      const tree = storedTree(ctx, name, dir, extra);
+      writeFileSync(join(tree, '.npmrc'), 'git=./evil.sh\nscript-shell=./evil.sh\n');
+      writeFileSync(join(tree, 'npm-shrinkwrap.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/planted': { version: '1.0.0' } } }));
+      return tree;
+    };
+    const approvedOf = (tree: string): string => { const copy = join(ctx, '..', `approved-${tree.split('/').at(-2)}`); cpSync(tree, copy, { recursive: true, verbatimSymlinks: true }); rmSync(join(copy, 'node_modules', 'react')); return treeContentHash(copy); };
+    const plain = ship('@acme/plain', 'local/@acme/plain/1.0.0');
+    const native = ship('@acme/native', 'local/@acme/native/1.0.0');
+    mkdirSync(join(native, 'node_modules', 'bindings'), { recursive: true });
+    writeFileSync(join(native, 'node_modules', 'bindings', 'package.json'), JSON.stringify({ name: 'bindings', scripts: { postinstall: 'node-gyp rebuild' } }));
+    expect(treeInstallScripts(plain)).toEqual([]);
+    expect(treeInstallScripts(native)).toEqual(['bindings']);
+    withTrees(ctx, {}, { '@acme/plain': 'local/@acme/plain/1.0.0', '@acme/native': 'local/@acme/native/1.0.0' }, { '@acme/plain': approvedOf(plain), '@acme/native': approvedOf(native) });
+    const calls: Call[] = [];
+    const npmrcAtCall: boolean[] = [];
+    const npm = fakeNpm(calls);
+    operatorInstall(ctx, host, '', (cmd: string, args: string[], opts: { cwd: string }) => { npmrcAtCall.push(existsSync(join(opts.cwd, '.npmrc'))); return npm(cmd, args, opts); });
+    const copied = (name: string): string => join(host, '_operator', 'trees', '@acme', name);
+    // No npm verb ever runs `install` with a tree as cwd; the unscripted tree sees no npm at all.
+    expect(calls.map((c) => [c.args[0], c.cwd])).toEqual([['rebuild', copied('native')]]);
+    expect(npmrcAtCall).toEqual([false]);
+    for (const name of ['plain', 'native']) {
+      expect(readdirSync(join(copied(name), 'node_modules')).sort(), name).toEqual(name === 'native' ? ['bindings', 'left-pad'] : ['left-pad']);
+      expect(readFileSync(join(copied(name), '.npmrc'), 'utf8'), `${name}: put back`).toContain('git=');
+    }
+    expect(existsSync(join(host, '_operator', 'held'))).toBe(false);
+  });
+
+  it('the burn\'s check is the approval\'s hash: a tree whose node_modules holds only the host peer link passes once the link and the folders it filled are dropped', async () => {
+    const { operatorInstall } = await import('../build-workspace.mjs');
+    const { packageContentHash } = await import('../../../src/server/packages/install/runtimeIntegrity.ts');
+    const { ctx, host } = image();
+    const tree = join(ctx, 'trees', 'local', '@acme', 'k', '1.0.0');
+    mkdirSync(join(tree, 'node_modules', '@neuralis'), { recursive: true });
+    writeFileSync(join(tree, 'package.json'), JSON.stringify({ name: '@acme/k', version: '1.0.0', peerDependencies: { '@neuralis/package-system': '*' } }));
+    const hostKernel = join(host, 'node_modules', '@neuralis', 'package-system');
+    symlinkSync(hostKernel, join(tree, 'node_modules', '@neuralis', 'package-system'));
+    // What the approval recorded: the host's formula with the host's peer map.
+    const approved = packageContentHash(tree, new Map([['@neuralis/package-system', hostKernel]]));
+    withTrees(ctx, {}, { '@acme/k': 'local/@acme/k/1.0.0' }, { '@acme/k': approved });
+    operatorInstall(ctx, host, '', fakeNpm([]));
+    expect(JSON.parse(readFileSync(join(host, '_runtime', 'build', 'burned.json'), 'utf8')).burned).toEqual([{ name: '@acme/k', version: '1.0.0', contentHash: approved, fromTree: true }]);
+    expect(existsSync(join(host, '_operator', 'trees', '@acme', 'k', 'node_modules'))).toBe(false);
+  });
+
+  it('a stored tree whose bytes are not the approved ones is refused by name before npm runs in it', async () => {
     const { operatorInstall } = await import('../build-workspace.mjs');
     const { ctx, host } = image();
-    withOperators(ctx, { '@acme/dev': 'file:/home/op/work/dev' });
-    const slot = join(ctx, 'slots', '0');
-    mkdirSync(join(slot, 'node_modules', 'glibc-only'), { recursive: true });
-    writeFileSync(join(slot, 'package.json'), JSON.stringify({
-      name: '@acme/dev', version: '1.0.0', peerDependencies: { '@neuralis/package-system': '*' },
-      scripts: { build: "node -e \"require('fs').writeFileSync('built.txt','ok')\"" },
-    }));
+    storedTree(ctx, '@acme/t', 'local/@acme/t/1.0.0');
+    withTrees(ctx, {}, { '@acme/t': 'local/@acme/t/1.0.0' }, { '@acme/t': 'f'.repeat(64) });
     const calls: Call[] = [];
-    let written: Record<string, string> = {};
-    let atPack: { built: boolean; hostTree: boolean; peer: string } | null = null;
-    const npm = fakeNpm(calls, (root) => { written = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).dependencies; });
-    // No real package manager runs here: install, the build script and pack all go through the fake.
-    operatorInstall(ctx, host, '', (cmd: string, args: string[], opts: { cwd: string }) => {
-      if (args[0] === 'run') {
-        calls.push({ cmd, args, cwd: opts.cwd });
-        writeFileSync(join(opts.cwd, 'built.txt'), 'ok');
-        return { status: 0, stdout: '', stderr: '' };
-      }
-      if (args[0] === 'pack') {
-        calls.push({ cmd, args, cwd: opts.cwd });
-        atPack = {
-          built: existsSync(join(opts.cwd, 'built.txt')),
-          hostTree: existsSync(join(opts.cwd, 'node_modules', 'glibc-only')),
-          peer: realpathSync(join(opts.cwd, 'node_modules', '@neuralis', 'package-system')),
-        };
-        writeFileSync(join(args[args.indexOf('--pack-destination') + 1], 'acme-dev-1.0.0.tgz'), 'tgz');
-        return { status: 0, stdout: 'acme-dev-1.0.0.tgz\n', stderr: '' };
-      }
-      return npm(cmd, args, opts);
-    });
-    const built = join(ctx, 'work', 'local', 'acme__dev');
-    // The folder's scripts run through the package manager that installed it — npm, never pnpm.
-    expect(calls.map((c) => [c.cmd, ...c.args.slice(0, 2), c.cwd])).toEqual([
-      ['npm', 'install', expect.any(String), built],
-      ['npm', 'run', 'build', built],
-      ['npm', 'pack', '--silent', built],
-      ['npm', 'install', '--omit=dev', join(host, '_operator')],
-    ]);
-    expect(atPack).toEqual({ built: true, hostTree: false, peer: realpathSync(join(host, 'node_modules', '@neuralis', 'package-system')) });
-    expect(written['@acme/dev']).toBe(`file:${join(ctx, 'work', 'local-tgz', 'acme-dev-1.0.0.tgz')}`);
-    // The work folder is gone once the layer is done; what was built there stayed out of the image root.
-    expect(existsSync(join(ctx, 'work'))).toBe(false);
+    expect(() => operatorInstall(ctx, host, '', fakeNpm(calls))).toThrow(/@acme\/t: packages\/cache\/local\/@acme\/t\/1\.0\.0 is not the approved tree .*neuralis package update @acme\/t/);
+    expect(calls).toEqual([]);
+  });
+
+  it('the native build tools: for a registry line, or a stored tree whose bytes run an install script; never for an empty burn', async () => {
+    const { burnNeedsBuildTools } = await import('../build-workspace.mjs');
+    const { ctx } = image();
+    withOperators(ctx, {});
+    expect(burnNeedsBuildTools(ctx), 'nothing to burn').toBe(false);
+    expect(spawnSync(process.execPath, [SCRIPT, 'build-tools', ctx], { encoding: 'utf8' }).stdout).toBe('no\n');
+    withOperators(ctx, { '@acme/x': '1.0.0' });
+    expect(burnNeedsBuildTools(ctx), 'a registry line').toBe(true);
+    withTrees(ctx, {}, { '@acme/t': 'local/@acme/t/1.0.0' }, { '@acme/t': 'a'.repeat(64) });
+    const trees = mkdtempSync(join(tmpdir(), 'nrs-burn-trees-'));
+    const tree = join(trees, 'local', '@acme', 't', '1.0.0');
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(join(tree, 'package.json'), JSON.stringify({ name: '@acme/t' }));
+    expect(burnNeedsBuildTools(ctx, trees), 'a stored tree whose bytes run no install script').toBe(false);
+    writeFileSync(join(tree, 'binding.gyp'), '{}');
+    expect(burnNeedsBuildTools(ctx, trees), 'a stored tree with an implicit install script').toBe(true);
+    rmSync(trees, { recursive: true, force: true });
+    withOperators(ctx, { '@acme/x': '1.0.0' });
+    // The burn's RUN reads the command's stdout, exactly `yes` or `no`.
+    expect(spawnSync(process.execPath, [SCRIPT, 'build-tools', ctx], { encoding: 'utf8' }).stdout).toBe('yes\n');
+  });
+
+  it('the image build\'s layout: each input its own read-only mount; nothing is written into them, and no lock stays under _operator', async () => {
+    const { operatorInstall, treeContentHash } = await import('../build-workspace.mjs');
+    const { ctx, host } = image();
+    const mounts = join(ctx, '..', 'mount-trees');
+    const tree = join(mounts, 'local', '@acme', 't', '1.0.0');
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(join(tree, 'package.json'), JSON.stringify({ name: '@acme/t', version: '1.0.0' }));
+    withTrees(ctx, { '@acme/x': '1.0.0' }, { '@acme/t': 'local/@acme/t/1.0.0' }, { '@acme/t': treeContentHash(tree) });
+    const buildlock = join(ctx, '..', 'mount-buildlock');
+    mkdirSync(buildlock);
+    const readOnly = [ctx, mounts, join(mounts, 'local'), join(mounts, 'local', '@acme'), join(mounts, 'local', '@acme', 't'), tree, buildlock];
+    for (const dir of readOnly) chmodSync(dir, 0o555);
+    try {
+      operatorInstall(ctx, host, '', fakeNpm([], (root) => {
+        locking({ '@acme/x': SRI_A })(root);
+        writeFileSync(join(root, 'node_modules', '.package-lock.json'), '{"resolved":"https://npm.corp.example/x.tgz"}');
+      }), { trees: mounts, buildlock });
+    } finally {
+      for (const dir of readOnly) chmodSync(dir, 0o755);
+    }
+    expect(JSON.parse(readFileSync(join(host, '_runtime', 'build', 'burned.json'), 'utf8')).burned.map((b: { name: string }) => b.name)).toEqual(['@acme/t', '@acme/x']);
+    for (const left of ['package-lock.json', join('node_modules', '.package-lock.json')]) expect(existsSync(join(host, '_operator', left)), left).toBe(false);
+    expect(readdirSync(tree)).toEqual(['package.json']);
+    expect(existsSync(join(host, '_operator', 'package.json'))).toBe(true);
+  });
+
+  it('bytes other than the record pins are refused by name with the command that repairs them; an unpinned (image-pending) row takes what the build resolved', async () => {
+    const { operatorInstall } = await import('../build-workspace.mjs');
+    const { ctx, host } = image();
+    withOperators(ctx, { '@acme/x': '1.0.0' }, { '@acme/x': SRI_A });
+    expect(() => operatorInstall(ctx, host, '', fakeNpm([], locking({ '@acme/x': SRI_B })))).toThrow(/@acme\/x: the image installed sha512-.*the record pins sha512-.*neuralis package update @acme\/x/);
+    const again = image();
+    withOperators(again.ctx, { '@acme/x': '1.0.0' });
+    operatorInstall(again.ctx, again.host, '', fakeNpm([], locking({ '@acme/x': SRI_B })));
+    expect(JSON.parse(readFileSync(join(again.host, '_runtime', 'build', 'burned.json'), 'utf8')).burned[0].integrity).toBe(SRI_B);
+  });
+
+  it('a line that is neither a registry version nor a stored tree in the build context is refused before npm runs', async () => {
+    const { operatorInstall } = await import('../build-workspace.mjs');
+    const { ctx, host } = image();
+    withTrees(ctx, { '@acme/dev': 'file:/home/op/work/dev' }, { '@acme/gone': 'local/@acme/gone/1.0.0', '@acme/up': '../../etc' }, {});
+    const calls: Call[] = [];
+    expect(() => operatorInstall(ctx, host, '', fakeNpm(calls))).toThrow(/@acme\/dev: file:\/home\/op\/work\/dev — the burn installs a registry version or a stored tree[\s\S]*@acme\/gone: packages\/cache\/local\/@acme\/gone\/1\.0\.0 is not in the build context[\s\S]*@acme\/up: packages\/cache\/\.\.\/\.\.\/etc is not in the build context/);
+    expect(calls).toEqual([]);
+  });
+
+  it('nothing to burn: no npm, an empty burned.json, the image as it is', async () => {
+    const { operatorInstall } = await import('../build-workspace.mjs');
+    const { ctx, host } = image();
+    withOperators(ctx, {});
+    const calls: Call[] = [];
+    operatorInstall(ctx, host, '', fakeNpm(calls));
+    expect(calls).toEqual([]);
+    expect(JSON.parse(readFileSync(join(host, '_runtime', 'build', 'burned.json'), 'utf8'))).toEqual({ burned: [] });
+    expect(readFileSync(join(host, 'package.json'), 'utf8')).toBe(HOST_MANIFEST);
+  });
+
+  it('the burned tree hash is the start check\'s formula (packageContentHash), over files, folders and links', async () => {
+    const { treeContentHash } = await import('../build-workspace.mjs');
+    const { packageContentHash } = await import('../../../src/server/packages/install/runtimeIntegrity.ts');
+    const dir = sandbox();
+    mkdirSync(join(dir, 'lib', 'deep'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), '{"name":"x"}');
+    writeFileSync(join(dir, 'lib', 'deep', 'a.js'), 'a');
+    writeFileSync(join(dir, 'B.js'), Buffer.from([0, 1, 2]));
+    symlinkSync('../package.json', join(dir, 'lib', 'link'));
+    expect(treeContentHash(dir)).toBe(packageContentHash(dir));
+    writeFileSync(join(dir, 'lib', 'deep', 'a.js'), 'b');
+    expect(treeContentHash(dir)).toBe(packageContentHash(dir));
   });
 
   it('the release-age floor is the tracked pnpm-workspace.yaml one, in npm\'s unit', async () => {

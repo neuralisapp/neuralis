@@ -246,6 +246,12 @@ export const workspaceHostPort: WorkspaceHostPort = {
     return mapVisibleSkills(getScopedSnapshot({ projectId, agentId }));
   },
 
+  // The held snapshot, scope-CHECKED the same way: the unscoped SSR seed and
+  // another agent's snapshot are `null`. Never a fetch here — the cache holds
+  // one scope, and fetching a window's foreign scope would swap the dock's out.
+  getPackageSnapshot: (scope) => getScopedSnapshot(scope),
+  subscribePackageSnapshot: (listener) => onSnapshotChange(() => listener()),
+
   buildEventStreamUrl: ({ packageSlug, agentId, projectId, types }) =>
     `/api/packages/${packageSlug}/events?${new URLSearchParams({ agentId, projectId, types })}`,
 

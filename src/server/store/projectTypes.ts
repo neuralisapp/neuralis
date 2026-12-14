@@ -55,7 +55,10 @@ export type AgentOwnershipEntry = {
 // Canonical spend-limit vocabulary is kernel-owned (periodic-pelican): per-rule
 // USD caps with a day|week|month window, exactly ONE period per rule.
 export type { SpendLimits, SpendLimitRule, SpendPeriod } from '@neuralis/package-system/contracts';
-import type { SpendLimits as SpendLimitsShape } from '@neuralis/package-system/contracts';
+import type { PackageAppCall, SpendLimits as SpendLimitsShape } from '@neuralis/package-system/contracts';
+
+/** One `ProjectRecord.packages` entry. */
+export type ProjectPackageEntry = { package?: unknown; config?: Record<string, unknown> };
 
 export type ProjectRecord = {
   id: string;
@@ -70,6 +73,13 @@ export type ProjectRecord = {
   /** Owner/admin trust overrides for project packages. Default: untrusted. */
   packageTrust?: Record<string, 'trusted' | 'untrusted'>;
   /**
+   * The `app.calls[]` entries of each package the project APPROVED (packageId
+   * → entries). Starts empty; setting a package Trusted approves its current
+   * manifest list, `PUT …/packages/:package/calls` approves a grown one. Absent
+   * = nothing approved. Read on every app-bridge call.
+   */
+  packageCallApprovals?: Record<string, PackageAppCall[]>;
+  /**
    * R2b (scope-guarding-magpie) — owner/admin base-access feature OVERRIDE per
    * package (packageId → feature id). RESTRICT-ONLY: it can only ATTACH a
    * required feature to an already-loaded package (e.g. isolate a native
@@ -78,6 +88,13 @@ export type ProjectRecord = {
    * manifest `accessFeature` ∪ this override (each independently required).
    */
   packageAccessFeature?: Record<string, string>;
+  /**
+   * Per stored package-row id (`packageInstanceId`), one entry `{ package?, config? }`:
+   * `config` holds a scoped code package's `configSettings[]` values at that row's
+   * level (project, user or agent alike); `package` is reserved and written by
+   * nothing. Not the agent record's `packages` map (on / off by package id).
+   */
+  packages?: Record<string, ProjectPackageEntry>;
   sandbox?: { landlock?: { enabled: boolean; networkAccess: boolean } };
   /**
    * happy-wondering-yeti — soft-archive marker. Set (ISO timestamp) ⇒ the project

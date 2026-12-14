@@ -22,7 +22,6 @@
 
 import {
   meetsRequires,
-  canAccessScope,
   hasFeature,
   isAbsoluteAssetUrl,
   isHtmlEntryPath,
@@ -32,6 +31,7 @@ import type {
   CardUiElement,
   DockUiElement,
   HostTarget,
+  PackageAppCall,
   PackageDefinition,
   PackageTrust,
   SessionContext,
@@ -39,13 +39,17 @@ import type {
   WidgetUiElement,
 } from '@neuralis/package-system/contracts';
 import type { SurfaceAssetKind } from '@neuralis/package-system';
-import { isManifestReadHidden, type ReadHidden } from '@neuralis/package-system/access';
+import { isManifestReadHidden, type PackageLevelVariant, type ReadHidden } from '@neuralis/package-system/access';
 import { createHash } from 'node:crypto';
 import { loadReadHiddenView } from './packageReadFloor';
 import { getCommunityPackageRegistry } from './runtime';
 import { getPackageRuntimeManager } from './PackageRuntimeManager';
-import { BUILTIN_PACKAGE_IDS } from '../host/bootstrap';
+import { canReachPackageOwner } from './installedRoots';
+import { BUILTIN_PACKAGE_IDS, peekRuntime } from '../host/bootstrap';
+import { isHostedName } from '../host/builtinSlots';
+import { hostPackageReaches } from './packageRecords';
 import { getProjectById } from '../store/ProjectStore';
+import type { ProjectAccessContext } from '../projects/access';
 
 /**
  * Caller scope for the visibility ladder — the same shape `snapshot.ts` used
@@ -120,6 +124,66 @@ export function matchesHost(definition: PackageDefinition, host: HostTarget): bo
   return !hosts || hosts.length === 0 || hosts.includes(host);
 }
 
+/** A hosted name's description at ONE level: its definition, its snapshot rows and its tree. */
+export type HostedCallerLevel = PackageLevelVariant & { root: string };
+
+/** A hosted name no level of which reaches the caller: hidden whole, never the registry's level. */
+export type HostedUnreached = { readonly none: true };
+
+/**
+ * A hosted name at the caller's OWN level. The registry holds ONE level of a
+ * hosted name (the least specific), the runners every level; a caller another
+ * level reaches is shown that level (`hosted.definitionFor`). `{ none: true }`
+ * when NO level reaches a caller with a project (or no runtime answers yet) —
+ * every consumer treats it as not visible, as agent-core's `callerView` does.
+ * `undefined` when the registry's level is the caller's, for a project-less
+ * caller, or for a name that is not hosted.
+ */
+export function hostedCallerLevel(packageId: string, caller: { projectId?: string; userId?: string; agentId?: string }, registered?: PackageDefinition): HostedCallerLevel | HostedUnreached | undefined {
+  if (!caller.projectId || !isHostedName(packageId)) return undefined;
+  const level = peekRuntime()?.hosted.definitionFor(packageId, { projectId: caller.projectId, ...(caller.userId ? { userId: caller.userId } : {}), ...(caller.agentId ? { agentId: caller.agentId } : {}) });
+  if (!level) return UNREACHED;
+  return level.definition !== registered ? level : undefined;
+}
+
+const UNREACHED: HostedUnreached = { none: true };
+
+/** Whether `answer` is a hosted name no level of which reaches the caller. */
+export function isHostedUnreached(answer: HostedCallerLevel | HostedUnreached | undefined): answer is HostedUnreached {
+  return answer !== undefined && 'none' in answer;
+}
+
+/** The caller's definition of `registered`: its own level's, `undefined` when no level reaches it. */
+function definitionAt(registered: PackageDefinition, caller: { projectId?: string; userId?: string; agentId?: string }): PackageDefinition | undefined {
+  const answer = hostedCallerLevel(registered.id, caller, registered);
+  return isHostedUnreached(answer) ? undefined : (answer?.definition ?? registered);
+}
+
+/** Every hosted name of `definitions` the caller holds at another level than the registry's, and those it reaches at none. */
+export function hostedCallerLevels(definitions: readonly PackageDefinition[], caller: { projectId?: string; userId?: string; agentId?: string }): { levels: Map<string, HostedCallerLevel>; unreached: Set<string> } {
+  const levels = new Map<string, HostedCallerLevel>();
+  const unreached = new Set<string>();
+  for (const definition of definitions) {
+    const answer = hostedCallerLevel(definition.id, caller, definition);
+    if (isHostedUnreached(answer)) unreached.add(definition.id);
+    else if (answer) levels.set(definition.id, answer);
+  }
+  return { levels, unreached };
+}
+
+/** The registered definition of `packageId` as this caller sees it — a hosted name's at the caller's own level, none when no level reaches it. */
+export function callerDefinitionOf(packageId: string, caller: { projectId?: string; userId?: string; agentId?: string }): PackageDefinition | undefined {
+  const registered = getCommunityPackageRegistry().getPackage(packageId);
+  return registered && definitionAt(registered, caller);
+}
+
+/** The tree a caller's surface of `packageId` is served from: the caller's own level's for a hosted name, else the loader's. */
+export function callerPackageRoot(packageId: string, caller: { projectId?: string; userId?: string; agentId?: string }): string | undefined {
+  const answer = hostedCallerLevel(packageId, caller);
+  if (isHostedUnreached(answer)) return undefined;
+  return answer?.root ?? getPackageRuntimeManager().getLoader().getStatus(packageId)?.packageRoot;
+}
+
 /**
  * Step 2 + 2b of the ladder — project install membership (builtins ∪ this
  * project's packages) and R2b source-owner scope isolation.
@@ -131,10 +195,13 @@ export function passesProjectAndOwnerScope(
   const projectId = scope.projectId;
   // No project, nothing project-owned: a package that lives in a project (a
   // `_packages/` drop or a loaded source package) is judged only inside its
-  // project, so a project-less snapshot carries builtins and installs alone —
-  // an allowlist, so a future id shape is not admitted by default.
-  if (!projectId) return BUILTIN_PACKAGE_IDS.has(definition.id);
-  if (BUILTIN_PACKAGE_IDS.has(definition.id)) return true; // builtins never scope-hidden
+  // project, so a project-less snapshot carries host packages for every
+  // project alone — an allowlist, so a future id shape is not admitted by
+  // default. A host package with a scoped code row passes only where it reaches.
+  if (BUILTIN_PACKAGE_IDS.has(definition.id)) return hostPackageReaches(definition.id, scope);
+  if (!projectId) return false;
+  // A hosted name (a code package of a project, user or agent): where its rows reach.
+  if (isHostedName(definition.id)) return hostPackageReaches(definition.id, scope);
   const manager = getPackageRuntimeManager();
   if (!manager.getProjectPackageIds(projectId).has(definition.id)) return false;
   // R2b — scope isolation: a package owned by a user/agent-scoped source is
@@ -143,7 +210,8 @@ export function passesProjectAndOwnerScope(
   // (default `_packages/`) ⇒ undefined ⇒ implicit project scope ⇒ visible.
   const ownerScope = manager.getPackageOwnerScope(projectId, definition.id);
   if (!ownerScope) return true;
-  return canAccessScope(
+  return canReachPackageOwner(
+    definition.id,
     ownerScope,
     {
       userId: scope.userId ?? '',
@@ -178,6 +246,26 @@ export function isPackageDefinitionVisible(
     return false;
   }
   return true;
+}
+
+/**
+ * Whether a project caller may ADDRESS one registered package by id (the
+ * package command/query lanes): the same ladder as the snapshot — owner scope,
+ * host code reach, manifest read verdict, base-access feature. A package the
+ * caller cannot see is answered exactly like one the registry does not hold.
+ */
+export async function isPackageAddressable(definition: PackageDefinition, projectId: string, access: ProjectAccessContext): Promise<boolean> {
+  const scope: PackageVisibilityScope = {
+    host: 'neuralis-workspace',
+    projectId,
+    userId: access.session.userId,
+    ...(access.session.agentId !== undefined ? { agentId: access.session.agentId } : {}),
+    role: access.member.role,
+    grantedFeatures: access.role.grantedFeatures,
+    packageAccessFeature: access.project.packageAccessFeature ?? {},
+    readHidden: await loadReadHiddenView(access.session, projectId, [definition.id]),
+  };
+  return isPackageDefinitionVisible(definition, scope, access.role.grantedFeatures);
 }
 
 /**
@@ -252,7 +340,7 @@ export type VisiblePackageSurface = {
    */
   assetMode: SurfaceAssetMode;
   trust: PackageTrust;
-  /** Server-computed surface fingerprint (renderer/url/bridge/trust digest). */
+  /** Server-computed surface fingerprint (renderer/url/trust/assetMode/app.calls digest). */
   fingerprint: string;
   /** Per-load package generation — changes when the definition is re-registered. */
   generation: string;
@@ -338,7 +426,6 @@ export function computeSurfaceFingerprint(input: {
   renderer: string;
   url?: string;
   importKey?: string;
-  bridgeEnabled: boolean;
   trust: PackageTrust;
   /**
    * The NORMALIZED mode, and REQUIRED. Without it a `bundle` → `self-contained`
@@ -346,6 +433,12 @@ export function computeSurfaceFingerprint(input: {
    * running with an injected `<base>` the declaration no longer authorizes.
    */
   assetMode: SurfaceAssetMode;
+  /**
+   * The package's declared `app.calls[]`, as declared (absent ⇒ `[]`): an
+   * edit to what the frame may call revokes its live scopes. The project's
+   * APPROVALS are not here — the app-call usecase reads them on every call.
+   */
+  appCalls: readonly PackageAppCall[];
 }): string {
   const digest = createHash('sha256')
     .update(
@@ -355,11 +448,11 @@ export function computeSurfaceFingerprint(input: {
         input.renderer,
         input.url ?? null,
         input.importKey ?? null,
-        input.bridgeEnabled,
         input.trust,
         // APPENDED, never inserted: a new field in the middle would change every
         // existing fingerprint and revoke every live scope for no reason.
         input.assetMode,
+        input.appCalls,
       ]),
     )
     .digest('base64url');
@@ -418,7 +511,6 @@ export async function resolveVisiblePackageSurface(
     return null;
   }
 
-  const bridgeEnabled = (surface as { bridge?: { enabled?: boolean } }).bridge?.enabled === true;
   const assetMode = normalizeSurfaceAssetMode(render.assetMode, render.renderer, url);
 
   return {
@@ -438,9 +530,9 @@ export async function resolveVisiblePackageSurface(
       renderer: render.renderer,
       url,
       importKey: render.import,
-      bridgeEnabled,
       trust,
       assetMode,
+      appCalls: definition.app?.calls ?? [],
     }),
     generation: getDefinitionGeneration(definition),
     definition,
@@ -519,7 +611,8 @@ async function resolveVisibleDefinition(
 ): Promise<{ definition: PackageDefinition; scope: PackageVisibilityScope; definitions: PackageDefinition[] } | null> {
   if (!session.projectId || !session.userId) return null;
 
-  const definitions = getCommunityPackageRegistry().listPackages();
+  // A hosted name at the caller's own level; one no level reaches is gone (`hostedCallerLevel`).
+  const definitions = getCommunityPackageRegistry().listPackages().flatMap((candidate) => definitionAt(candidate, session) ?? []);
   const definition = definitions.find((candidate) => candidate.id === packageId);
   if (!definition) return null;
 

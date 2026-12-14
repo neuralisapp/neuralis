@@ -1,0 +1,20 @@
+{
+  "id": "dr-u01-fixture",
+  "parentConversationId": "20261209T193442-70dd42",
+  "parentToolUseId": "toolu_u01_fixture",
+  "title": "u01 fixture delegate",
+  "agent": "alpha",
+  "model": "gpt-6-luna",
+  "task": "Summarize the fixture notes.",
+  "status": "completed",
+  "stopReason": "end_turn",
+  "steps": 1,
+  "durationMs": 1200,
+  "toolsUsed": {},
+  "createdAt": "2026-12-09T19:35:10.000Z",
+  "updatedAt": "2026-12-09T19:35:11.200Z",
+  "mode": "background",
+  "spawnedByUserId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "reportedAt": "2026-12-09T19:35:12.000Z",
+  "formatVersion": 2
+}

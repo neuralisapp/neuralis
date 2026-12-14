@@ -171,10 +171,9 @@ function assertShippableTree() {
   for (const [name, spec] of machineLocal) console.error(`    ${name}: ${spec}`);
   console.error(
     `${c.dim}A publish rehearsal must run against the shippable tree (a real publish runs from a\n` +
-      `clean checkout). Remove them for the run and re-add afterwards:\n` +
-      `  pnpm neuralis:pkg remove ${machineLocal[0][0]}\n` +
-      `  node neuralis/scripts/build/channel1-rehearsal.mjs\n` +
-      `  pnpm neuralis:pkg add ${machineLocal[0][0]} --path <dir>${c.reset}`,
+      `clean checkout). Delete the line(s) from neuralis/package.json and run it again —\n` +
+      `a package folder joins this machine's host with \`neuralis package install <folder>\`:\n` +
+      `  node neuralis/scripts/build/channel1-rehearsal.mjs${c.reset}`,
   );
   process.exit(1);
 }

@@ -9,8 +9,9 @@
  * nothing here can address another project.
  *
  * A ROW is a signal, never content: `{ seq, id, type, packageId, dock?,
- * subjectId, tone, title, at, count, nav? }` — no error text, no transcript, no
- * path. `packageId` is the publishing package's MANIFEST id (the event's
+ * subjectId, tone, title, at, count, nav?, publisher? }` — no error text, no
+ * transcript, no path. `publisher` is the package runner level that published
+ * the event, kept for the read-time visibility check and never served. `packageId` is the publishing package's MANIFEST id (the event's
  * `source`), so `<packageId>:<dock>` names the dock item the badge sits on.
  * `title` is at most {@link MAX_NOTIFICATION_TITLE_CHARS} characters and is
  * only ever rendered as text.
@@ -69,9 +70,11 @@ export type NotificationRow = {
   /** Always 1 on disk; the merge count lives in `state.json` and is overlaid on read. */
   count: number;
   nav?: NotificationNav;
+  /** The publishing runner's level key (the event's `publisher`); a row without one is judged as before. */
+  publisher?: string;
 };
 
-/** A row as the list route serves it. */
+/** A row as the list route reads it (the route serves it without `publisher`). */
 export type NotificationView = NotificationRow & { read: boolean };
 
 /** Unread counts — the badge numbers. `byDock` keys are `<packageId>:<dockId>`. */
@@ -100,6 +103,9 @@ export type NotificationInput = {
   tone: PackageEventTone;
   title: string;
   nav?: NotificationNav;
+  publisher?: string;
+  /** Ask the recipient's connected clients to open the new row's app (`notify.open`); a merge into an unread twin opens nothing. */
+  open?: true;
 };
 
 export type ReadSelection = { ids: string[] } | { dock: string } | { all: true };
@@ -118,7 +124,8 @@ export type NotificationGroup = {
 };
 
 
-export type NotificationCountsEvent = { projectId: string; userId: string; unread: UnreadCounts };
+/** `open`: a NEW row asks to be opened — its id only, never its `nav` (the client reads the row back through the gated list). */
+export type NotificationCountsEvent = { projectId: string; userId: string; unread: UnreadCounts; open?: { id: string } };
 type CountsListener = (event: NotificationCountsEvent) => void;
 
 type NotificationSlot = {
@@ -344,7 +351,8 @@ function clampTitle(title: string): string {
  * Record one notification for one recipient: merge into its unread twin, or
  * append a new row; then retention; then the live counts signal — only when
  * the unread numbers moved (a merge into an unread twin changes no number, so
- * it sends no frame). Returns `false` when the coordinates name no directory
+ * it sends no frame), or a new row asks to be opened (`open`: the frame then
+ * carries that row's id, whether the numbers moved or not). Returns `false` when the coordinates name no directory
  * (nothing written).
  */
 export async function deliverNotification(
@@ -362,6 +370,7 @@ export async function deliverNotification(
     const at = now.toISOString();
     const key = mergeKey(input.type, input.subjectId);
     const twin = Object.entries(state.unread).find(([, entry]) => entry.key === key)?.[0];
+    let opened: string | undefined;
     if (twin) {
       state.merged[twin] = { count: (state.merged[twin]?.count ?? 1) + 1, at };
     } else {
@@ -378,18 +387,20 @@ export async function deliverNotification(
         at,
         count: 1,
         ...(input.nav ? { nav: input.nav } : {}),
+        ...(input.publisher !== undefined ? { publisher: input.publisher } : {}),
       };
       await slot().appender.append(log, row);
       state.unread[row.id] = { key, dock: dockKey(input.packageId, input.dock) };
       state.rows += 1;
       state.oldestAt ??= at;
       await compactIfDue(log, state, now.getTime());
+      if (input.open && row.nav) opened = row.id;
     }
     await writeState(statePath, state);
     const counts = countsOf(state);
-    return { counts, moved: !sameCounts(before, counts) };
+    return { counts, moved: !sameCounts(before, counts), opened };
   });
-  if (result.moved) emitCounts({ projectId, userId, unread: result.counts });
+  if (result.moved || result.opened) emitCounts({ projectId, userId, unread: result.counts, ...(result.opened ? { open: { id: result.opened } } : {}) });
   return true;
 }
 

@@ -53,8 +53,23 @@ async function platformConfig(ctx: OfflineUpgradeContext): Promise<Record<string
   return parsed as Record<string, unknown>;
 }
 
-async function deps(ctx: OfflineUpgradeContext): Promise<PackageDataZoneUpgradeDeps> {
+/** The checkpoint entry a log-level re-key writes: the platform config, when it holds overrides. */
+export async function logLevelOverrideFiles(ctx: OfflineUpgradeContext): Promise<string[]> {
   const overrides = (await platformConfig(ctx))?.packageLogLevelOverrides;
+  return typeof overrides === 'string' && overrides.length > 0 ? [PLATFORM_CONFIG] : [];
+}
+
+/** `packageLogLevelOverrides` with every key in `prefixes` re-keyed; nothing written when nothing changes. */
+export async function rewritePlatformLogLevelOverrides(ctx: OfflineUpgradeContext, prefixes: ReadonlyMap<string, string>): Promise<void> {
+  const config = await platformConfig(ctx);
+  const value = config?.packageLogLevelOverrides;
+  if (!config || typeof value !== 'string' || value.length === 0) return;
+  const next = rewriteLogLevelOverrideKeys(value, prefixes);
+  // The store's own serialization (`PlatformConfigStore` writes `JSON.stringify(data, null, 2)`).
+  if (next !== value) await durableReplaceFile(join(ctx.home, PLATFORM_CONFIG), JSON.stringify({ ...config, packageLogLevelOverrides: next }, null, 2));
+}
+
+async function deps(ctx: OfflineUpgradeContext): Promise<PackageDataZoneUpgradeDeps> {
   return {
     roots: { home: ctx.home, appRoot: ctx.appRoot, projectsRoot: ctx.projectsRoot },
     npmPackageIds: [...BUILTIN_PACKAGE_IDS],
@@ -69,15 +84,8 @@ async function deps(ctx: OfflineUpgradeContext): Promise<PackageDataZoneUpgradeD
       return pendingOfflineKinds(ledger, existed, declarations.values()).some(({ kind, from }) =>
         offlineUpgradeSteps(declarations.get(kind)!).some((step) => step.id === identity && step.to > from));
     },
-    extraCheckpointFiles: typeof overrides === 'string' && overrides.length > 0 ? [PLATFORM_CONFIG] : [],
-    async rewriteLogLevelOverrides(prefixes) {
-      const config = await platformConfig(ctx);
-      const value = config?.packageLogLevelOverrides;
-      if (!config || typeof value !== 'string' || value.length === 0) return;
-      const next = rewriteLogLevelOverrideKeys(value, prefixes);
-      // The store's own serialization (`PlatformConfigStore` writes `JSON.stringify(data, null, 2)`).
-      if (next !== value) await durableReplaceFile(join(ctx.home, PLATFORM_CONFIG), JSON.stringify({ ...config, packageLogLevelOverrides: next }, null, 2));
-    },
+    extraCheckpointFiles: await logLevelOverrideFiles(ctx),
+    rewriteLogLevelOverrides: (prefixes) => rewritePlatformLogLevelOverrides(ctx, prefixes),
   };
 }
 

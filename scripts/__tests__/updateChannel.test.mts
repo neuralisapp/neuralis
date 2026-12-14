@@ -10,7 +10,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { compareReleaseVersions, parseReleaseManifest } from '@neuralis/package-system/contracts';
 import { detectChannel, discoverBuiltinDeps } from '../setup/discoverPackages.mts';
 import { imageTagAfterUpdate, upsertEnvValue } from '../setup/envFile.mts';
-import { companionImageMove, companionVersionsFor, downgradeRefusal, moveCompanionImages, npmInvocation, parseUpdateArgs, planLine, readReleaseManifest, recreateStep, refuseLayout, releaseInstallPolicy, RELEASE_MANIFEST_URL, retireEnvSessionSecret, run as runUpdateVerb, runStack, withInstallPolicy } from '../update.mts';
+import { companionImageMove, companionVersionsFor, downgradeRefusal, moveCompanionImages, npmInvocation, parseUpdateArgs, planLine, readReleaseManifest, recreateKind, recreateStep, refuseLayout, releaseInstallPolicy, RELEASE_MANIFEST_URL, retireEnvSessionSecret, run as runUpdateVerb, runStack, withInstallPolicy } from '../update.mts';
 import { applyStack, HEALTH_TIMEOUT_MS, IMAGE_PORTS, outsideComposeRefusal, stackCommands, type HealthAnswer, type StackPorts } from '../update/stack.mts';
 import { checkpointTakenLine } from '../upgrade.mts';
 import { mergePlatformConfig, platformConfigPath } from '../setup/platformConfig.mts';
@@ -311,9 +311,9 @@ describe('the update command refuses rather than half-working', () => {
   });
 
   it('spells a verb the way each layout types it; a context decides by its own folders', () => {
-    expect(spellOn('folder', 'pkg remove <name>')).toBe('npx neuralis pkg remove <name>');
-    expect(spellOn('monorepo', 'pkg remove <name>')).toBe('pnpm neuralis:pkg remove <name>');
-    expect(spellOn('clone', 'pkg remove <name>')).toBe('npx neuralis pkg remove <name>');
+    expect(spellOn('folder', 'mount remove <slug>')).toBe('npx neuralis mount remove <slug>');
+    expect(spellOn('monorepo', 'mount remove <slug>')).toBe('pnpm neuralis:mount remove <slug>');
+    expect(spellOn('clone', 'mount remove <slug>')).toBe('npx neuralis mount remove <slug>');
     expect(spellOn('clone', 'rebuild')).toBe('npx neuralis rebuild');
     // Reached as `docker compose run` of an image-only folder's app: the operator typed `neuralis …` on the host.
     expect(spellOn('container', 'mount list')).toBe('neuralis mount list');
@@ -411,20 +411,32 @@ describe('the update command refuses rather than half-working', () => {
     expect(json.image).toEqual({ current: '0.1.0', target: '0.2.0', unchanged: false });
   });
 
-  it('after a release move a folder with operator packages rebuilds its derived image; with none it recreates on the release image', () => {
+  it('after a release move an install whose record pins a package to burn — or whose package.json still has operator lines — rebuilds; with neither it recreates on the release image', () => {
+    const home = mkdtempSync(join(tmpdir(), 'neuralis-recreate-home-'));
     const folder = fakeFolder();
-    expect(recreateStep(folder.installDir, 'folder')).toMatch(/^npx neuralis rebuild .*derived image/);
+    expect(recreateStep(folder.installDir, 'folder', home)).toMatch(/^npx neuralis rebuild .*derived image/);
     writeFileSync(join(folder.installDir, 'package.json'), JSON.stringify({ private: true, dependencies: { neuralis: '0.1.0' } }));
-    expect(recreateStep(folder.installDir, 'folder')).toMatch(/^docker compose up -d -V /);
-    // A clone is the host package itself: no derived image, whatever its lines.
+    expect(recreateStep(folder.installDir, 'folder', home)).toMatch(/^docker compose up -d -V /);
+    // A clone is the host package itself: its lines are no operator lines.
     const clone = fakeInstall({ '@acme/ops': '1.0.0' });
-    expect(recreateStep(clone, 'clone')).toMatch(/^docker compose up -d -V /);
+    expect(recreateStep(clone, 'clone', home)).toMatch(/^docker compose up -d -V /);
+    // The record pins one: both rebuild (the clone through its `burned` stage).
+    mkdirSync(join(home, 'app', 'config'), { recursive: true });
+    writeFileSync(join(home, 'app', 'config', 'packages.lock.json'), JSON.stringify({ version: 3, packages: [
+      { name: '@acme/ops', kind: 'code', scope: { level: 'platform' }, source: { source: 'npm', package: '@acme/ops', version: '1.0.0' }, origin: 'npm', pin: { version: '1.0.0' }, state: 'image-pending', approvedAt: '2026-11-24T00:00:00.000Z', approvedBy: 'operator' },
+    ] }));
+    expect(recreateKind(folder.installDir, home)).toBe('rebuild');
+    expect(recreateKind(clone, home)).toBe('rebuild');
+    rmSync(home, { recursive: true, force: true });
   });
 
-  it('a single-package run moves only an operator registry package, at an exact version', async () => {
+  it('a package name is refused by name: a package moves with `neuralis package update`, the rebuild burns its pin', async () => {
     const folder = fakeFolder();
-    await expect(runUpdateVerb(['@acme/ops'], cliContext(folder))).rejects.toThrow(/give @acme\/ops its version/);
-    await expect(runUpdateVerb(['agent-core', '--version', '0.2.0'], cliContext(folder))).rejects.toThrow(/not a registry-installed package of this folder/);
+    await expect(runUpdateVerb(['@acme/ops'], cliContext(folder))).rejects.toThrow(/"update @acme\/ops" is gone: a package moves while the host runs/);
+    let detail = '';
+    try { await runUpdateVerb(['@acme/ops', '--version', '1.0.1'], cliContext(folder)); } catch (error) { detail = (error as CliExit).detail.join('\n'); }
+    expect(detail).toContain('neuralis package update @acme/ops');
+    expect(detail).toContain('npx neuralis rebuild');
   });
 
   it('starts npm through the npm CLI that ran `npx neuralis`, never by a name Windows resolves only to npm.cmd', () => {

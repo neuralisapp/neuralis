@@ -67,7 +67,7 @@ const DEFAULT_PACKAGES_SYNC_EXCLUDES = [
   'credentials/**', '**/credentials/**',
 ];
 
-const PACKAGES_DESCRIPTION = 'Project package drop-zone (_packages/) — WASM and source packages load from here.';
+const PACKAGES_DESCRIPTION = 'Project package folder (_packages/) — project packages load from here.';
 const BRAIN_DESCRIPTION = 'Vector memory — semantic search across everything synced into the brain.';
 
 const PACKAGES_PATHS = [

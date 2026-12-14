@@ -95,6 +95,8 @@ export type AssetScopeCoordinate = {
 export type PackageAssetScopeHandle = {
   /** Scoped, identity-free URL — stable for this document generation. */
   url: string;
+  /** The scope handle the app bridge relays in its request BODY (never a URL it builds). */
+  handle: string;
   /** Idempotent release; the LAST release sends a best-effort close. */
   release(): void;
   /** Revocation signal (heartbeat 403/410). Returns the unsubscribe. */
@@ -276,6 +278,7 @@ export async function acquirePackageAssetScope(
   let released = false;
   return {
     url: state.url,
+    handle: state.handle,
     release: () => {
       if (released) return;
       released = true;

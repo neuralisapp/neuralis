@@ -17,10 +17,14 @@ const mocks = vi.hoisted(() => ({
   existsSync: vi.fn(),
   realpathSync: vi.fn(),
   deleteProjectAgentScopes: vi.fn(),
+  deleteUserCredentials: vi.fn(),
 }));
 
 vi.mock('../../store/credentialStoreInstance', () => ({
-  getCredentialStore: () => ({ deleteProjectAgentScopes: mocks.deleteProjectAgentScopes }),
+  getCredentialStore: () => ({
+    deleteProjectAgentScopes: mocks.deleteProjectAgentScopes,
+    deleteUserCredentials: mocks.deleteUserCredentials,
+  }),
 }));
 
 vi.mock('../../config/env', () => ({ getEnv: mocks.getEnv }));
@@ -139,6 +143,12 @@ describe('purgeProject', () => {
     expect(mocks.deleteProjectAgentScopes).toHaveBeenCalledWith('proj-1');
     expect(mocks.rm).not.toHaveBeenCalledWith(`${APP_ROOT}/credentials/agents/agent-a`, expect.anything());
     expect(mocks.deleteProject).toHaveBeenCalledWith('proj-1');
+    // Every user's OWN MCP accounts of THIS project, and nothing else of a user's scope.
+    expect(mocks.deleteUserCredentials).toHaveBeenCalledOnce();
+    const [select, userId] = mocks.deleteUserCredentials.mock.calls[0]!;
+    expect(userId).toBeUndefined();
+    expect(['mcp.docs.own.proj-1.u.accessToken', 'mcp.docs.own.proj-1.a.agent-a.header.X_KEY'].map(select)).toEqual([true, true]);
+    expect(['mcp.docs.own.proj-2.u.accessToken', 'mcp.docs.accessToken', 'llm.openai'].map(select)).toEqual([false, false, false]);
 
     // Ordering: deprovision → tree rm → deleteProject.
     expect(order.indexOf('deprovision')).toBeLessThan(order.indexOf(`rm:${PROJECTS_ROOT}/proj-1`));
@@ -154,6 +164,7 @@ describe('purgeProject', () => {
     expect(mocks.rm).not.toHaveBeenCalled();
     expect(mocks.deleteProject).not.toHaveBeenCalled();
     expect(mocks.deleteProjectAgentScopes).not.toHaveBeenCalled();
+    expect(mocks.deleteUserCredentials).not.toHaveBeenCalled();
   });
 
   it('a pending package boot fence holds all removals until its hook settles', async () => {

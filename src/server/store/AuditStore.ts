@@ -59,11 +59,20 @@ export type AuditAction =
   | 'package.update'
   | 'package.request'
   | 'package.request_dismissed'
+  // A catalogue added to, read again in, or removed from a scope's list (`details.change`).
+  | 'package.marketplace'
   | 'package.restart'
   | 'package.build'
   | 'package.publish'
   | 'package.trust.change'
   | 'package.access_feature.change'
+  // The app bridge: an approved `app.calls[]` list (`package.calls.approve`) and one
+  // frame-relayed call (`package.app_call` — package, surface, call, status; never the body).
+  | 'package.calls.approve'
+  | 'package.app_call'
+  // A project package's `defaultRoleGrants` named a native or `platform.*` id: the grant was
+  // refused (the package loaded) — package id, version and the refused ids per role.
+  | 'package.grant_refused'
   | 'connector.create'
   | 'connector.update'
   | 'connector.delete'

@@ -1,0 +1,11 @@
+{
+  "id": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "email": "owner-u01@test.com",
+  "name": "owner-u01",
+  "passwordHash": "fixture-not-a-hash",
+  "status": "active",
+  "mustChangePassword": false,
+  "createdAt": "2026-12-09T19:29:35.865Z",
+  "updatedAt": "2026-12-09T19:30:44.249Z",
+  "lastLoginAt": "2026-12-09T19:30:44.248Z"
+}

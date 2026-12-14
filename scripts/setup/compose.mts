@@ -21,11 +21,14 @@
  * updates. See docs/architect/setup-and-update.md.
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { IMAGE_DATA_HOME } from '@neuralis/package-system/paths';
-import { feedPrivateScopeRecord, npmrcProblems, planLocalSources, sha256Text } from '../build/build-workspace.mjs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { parseInstallRecordFile, serializeInstallRecordFile, type InstallRecord, type InstallState } from '@neuralis/package-system/contracts';
+import { IMAGE_DATA_HOME, installRecordPath, pluginCacheDir, pluginCacheLeaf, pluginCacheRoot, privateScopeRecordPath } from '@neuralis/package-system/paths';
+import { BURN_FILE, feedPrivateScopeRecord, isLocalSourceSpec, PRIVATE_SCOPES_FILE, treeInstallScripts, npmrcProblems, readTarballManifest, sha256Text, treeContentHash, unpackTarball } from '../build/build-workspace.mjs';
 import { spell } from '../cli/spelling.mts';
 import { CLOUDFLARED_IMAGE, tunnelDir } from './cloudflaredVersion.mts';
 import { OLLAMA_DEFAULT_PORT, OLLAMA_IMAGE } from './ollamaVersion.mts';
@@ -94,52 +97,218 @@ export type ComposeEmitInput = {
    */
   imageTag: string | null;
   /**
-   * What a build is handed beside its context (`resolveBuildInputs`):
-   * one named context per local package source (`localpkg<slot>`, overriding the
-   * Dockerfile's empty stage of that name), the build-state folder (the exported
-   * build lock, used when it fits the tracked lock, and the private-scope record),
-   * and the operator's `.npmrc` as a BuildKit secret — a path,
-   * never its content. On an image channel they feed the derived image only.
+   * What a build is handed beside its context (`resolveBuildInputs`): the burn
+   * (the install record's pinned packages, `planBurn`), the build-state folder
+   * (the private-scope record) and the operator's `.npmrc` as a BuildKit
+   * secret — a path, never its content. On an image channel they feed the
+   * derived image only.
    */
   build: BuildInputs;
   /**
-   * The npm install folder's derived image (`planOperatorImage`): its operator
-   * packages over `neuralisapp/neuralis:<imageTag>`, built from a generated
-   * context beside this file. `null` — no operator package, or not an install
-   * folder — keeps the plain `image:` line.
+   * The npm install folder's derived image (`planOperatorImage`): the burn over
+   * `neuralisapp/neuralis:<imageTag>`, built from a generated context beside
+   * this file. `null` — nothing to burn, or not an install folder — keeps the
+   * plain `image:` line.
    */
   operatorImage: OperatorImage | null;
 };
 
 export type BuildInputs = {
-  localSources: ReadonlyArray<{ slot: number; name: string; contextDir: string }>;
+  burn: BurnPlan;
   buildLockDir: string | null;
   npmrcFile: string | null;
 };
 
-export const NO_BUILD_INPUTS: BuildInputs = { localSources: [], buildLockDir: null, npmrcFile: null };
+/** The record states whose rows the image carries (or is asked to): a registry row in one of them is burned by its pin. */
+export const IMAGE_ROW_STATES: ReadonlySet<InstallState> = new Set<InstallState>(['image', 'image-stale', 'image-pending']);
+
+/** Why a code row stays out of the image. */
+const LEFT_OUT: Partial<Record<InstallState, string>> = {
+  'image-removed': 'removed — this rebuild leaves it out of the image',
+  refused: 'refused',
+};
+
+/**
+ * What `neuralis rebuild` burns into this machine's image, read from the
+ * install record (`<home>/app/config/packages.lock.json`) — only what cannot
+ * run from its own store folder (`<home>/packages/cache/<dir>`), which is
+ * every other code row:
+ *
+ * - an ENTERPRISE row (a line the operator's `package.json` held, taken over
+ *   into the record — `approvedBy: 'operator'`) and a PRIVATE-REGISTRY row (a
+ *   registry ask while a private scope is recorded, `image-pending`): a
+ *   registry row in an image state is burned as its pinned npm line (the build
+ *   resolves it with the build's credentials, which a running host never reads);
+ *   one with a store folder is burned FROM that folder;
+ * - an INSTALL-SCRIPT row: a package whose tree runs an install script (its
+ *   bytes, `treeInstallScripts` — the predicate the burn rebuilds by) — a
+ *   running host installs with `--ignore-scripts`, so the build runs them,
+ *   over the approved tree, from its store folder.
+ *
+ * The trees go in through ONE read-only context, the store root. Every other
+ * row is named with why it stays out; `fromCache` counts the code rows that
+ * run from their store folder; declarative rows only counted (they never
+ * enter an image).
+ */
+export type BurnPlan = {
+  /** Registry rows: name → the npm line the image installs. */
+  dependencies: Readonly<Record<string, string>>;
+  /** Registry rows' integrity pins. */
+  pins: Readonly<Record<string, string>>;
+  /** Tree rows: name → its store folder (`dir`) under the store root. */
+  trees: Readonly<Record<string, string>>;
+  /** Tree rows' approved content hash. */
+  hashes: Readonly<Record<string, string>>;
+  /** Why each burned row burns: the three counts the plan prints. */
+  counts: Readonly<{ enterprise: number; privateRegistry: number; installScript: number }>;
+  skipped: ReadonlyArray<{ name: string; reason: string }>;
+  /** Code rows that run from their store folder (not burned). */
+  fromCache: number;
+  declarative: number;
+  /** The store root (`<home>/packages/cache`) when a tree burns. */
+  treesDir: string | null;
+  /** Where the monorepo build reads `burn.json` (`<home>/build/burn`, the `burn` named context); null on the other channels and with nothing to burn. */
+  contextDir: string | null;
+};
+
+export const NO_BURN: BurnPlan = { dependencies: {}, pins: {}, trees: {}, hashes: {}, counts: { enterprise: 0, privateRegistry: 0, installScript: 0 }, skipped: [], fromCache: 0, declarative: 0, treesDir: null, contextDir: null };
+
+export const NO_BUILD_INPUTS: BuildInputs = { burn: NO_BURN, buildLockDir: null, npmrcFile: null };
+
+/** The burn plan of `neuralisHome`'s record and every problem that stops it (an unreadable record, an image row with neither a pin nor a tree). */
+export function planBurn(neuralisHome: string): { plan: BurnPlan; problems: string[] } {
+  const recordPath = installRecordPath(join(neuralisHome, 'app'));
+  const parsed = parseInstallRecordFile(existsSync(recordPath) ? readFileSync(recordPath, 'utf-8') : null, new Set());
+  if (!parsed.ok) {
+    return { plan: NO_BURN, problems: parsed.problems.map((p) => `${recordPath} · ${p.name ?? `row ${p.index}`}: ${p.message}`) };
+  }
+  const dependencies: Record<string, string> = {};
+  const pins: Record<string, string> = {};
+  const trees: Record<string, string> = {};
+  const hashes: Record<string, string> = {};
+  const counts = { enterprise: 0, privateRegistry: 0, installScript: 0 };
+  const skipped: Array<{ name: string; reason: string }> = [];
+  const problems: string[] = [];
+  let declarative = 0;
+  let fromCache = 0;
+  for (const row of [...parsed.file.packages].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (row.kind !== 'code') {
+      declarative += 1;
+      continue;
+    }
+    // An image is every project's: only a row for the whole platform may enter it (fail-closed on a scope or a `for`).
+    if (row.scope.level !== 'platform' || row.for !== undefined) {
+      skipped.push({ name: row.name, reason: 'not for the whole platform — an image serves every project, so it runs only from its store folder' });
+      continue;
+    }
+    const left = LEFT_OUT[row.state];
+    if (left !== undefined) {
+      skipped.push({ name: row.name, reason: row.state === 'refused' && row.reason ? `refused: ${row.reason}` : left });
+      continue;
+    }
+    const tree = row.dir ? pluginCacheDir(neuralisHome, row.dir) : null;
+    const hasTree = tree !== null && existsSync(join(tree, 'package.json'));
+    const imageRow = IMAGE_ROW_STATES.has(row.state);
+    const scripted = hasTree && treeInstallScripts(tree).length > 0;
+    if (!imageRow && !scripted) {
+      fromCache += 1;
+      continue;
+    }
+    if (hasTree && row.contentHash) {
+      trees[row.name] = row.dir!;
+      hashes[row.name] = row.contentHash;
+    } else if (row.source.source === 'npm' && imageRow) {
+      dependencies[row.name] = row.pin?.version ?? row.source.version ?? 'latest';
+      if (row.pin?.integrity) pins[row.name] = row.pin.integrity;
+    } else {
+      problems.push(`${row.name}: ${row.state}, but neither a registry pin nor its stored tree (${row.dir ? `packages/cache/${row.dir}` : 'no store folder'}) — reinstall it while the host runs (\`neuralis package update ${row.name}\`), or remove it`);
+      continue;
+    }
+    if (row.approvedBy === 'operator') counts.enterprise += 1;
+    else if (imageRow && row.source.source === 'npm') counts.privateRegistry += 1;
+    else counts.installScript += 1;
+  }
+  return {
+    plan: { dependencies, pins, trees, hashes, counts, skipped, fromCache, declarative, treesDir: Object.keys(trees).length > 0 ? pluginCacheRoot(neuralisHome) : null, contextDir: null },
+    problems,
+  };
+}
+
+/** The plan as the operator reads it, one line: why each burned package burns, and how many run from their store folder. */
+export function burnSummary(plan: BurnPlan): string {
+  const n = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+  return `burn: ${n(plan.counts.enterprise, 'enterprise package')} (neuralis/package.json), ${plan.counts.privateRegistry} private-registry, ${plan.counts.installScript} install-script · ${n(plan.fromCache, 'package')} run from packages/cache (not burned)`;
+}
+
+/** The file the burn reads from its context: `burn.json`. */
+export function burnContextFiles(plan: BurnPlan): Record<string, string> {
+  return { [BURN_FILE]: `${JSON.stringify({ dependencies: plan.dependencies, pins: plan.pins, trees: plan.trees, hashes: plan.hashes, skipped: plan.skipped }, null, 2)}\n` };
+}
+
+/** Whether the plan installs anything — the one predicate the channels share. */
+export function burnsAnything(plan: BurnPlan): boolean {
+  return Object.keys(plan.dependencies).length > 0 || Object.keys(plan.trees).length > 0;
+}
+
+/**
+ * The burn's own layer, shared by the monorepo Dockerfile's `burned` stage and
+ * an npm install folder's generated Dockerfile (a drift test holds the
+ * Dockerfile to it): the native build tools only when a package may run an
+ * install script (`burnNeedsBuildTools`), requested with `--upgrade` so a
+ * runner layer built against an older Alpine index takes the index's matching
+ * python3 instead of a new sub-package over its files (the runner keeps
+ * python3 and make in its world, so `apk del` leaves them), the burn, then the
+ * UI-compatibility and admission checks over the whole set — the burned
+ * packages judged as a registry package is (named and refused, never a failed
+ * build). Every input is a read-only BIND mount of a stage of its name
+ * (`burnhelper` the build helper, `burn`, `trees` the store root, `buildlock`), never a
+ * COPY, so no layer of the image carries them; the `.npmrc` is a BuildKit
+ * secret.
+ */
+export const BURN_RUN_LINES: readonly string[] = [
+  'RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \\',
+  '    --mount=type=bind,from=burnhelper,target=/tmp/operator/helper \\',
+  '    --mount=type=bind,from=burn,target=/tmp/operator/burn \\',
+  '    --mount=type=bind,from=trees,target=/tmp/operator/trees \\',
+  '    --mount=type=bind,from=buildlock,target=/tmp/operator/buildlock \\',
+  '    tools=$(node /tmp/operator/helper/build-workspace.mjs build-tools /tmp/operator/burn) && \\',
+  '    if [ "$tools" = yes ]; then apk add --no-cache --upgrade --virtual .operator-build python3 make g++; fi && \\',
+  '    node /tmp/operator/helper/build-workspace.mjs operator-install /tmp/operator/burn /neuralis /root/.npmrc /tmp/operator/trees /tmp/operator/buildlock && \\',
+  '    node /tmp/operator/helper/build-workspace.mjs ui-compat /neuralis /neuralis/node_modules/@neuralis/package-system /neuralis/_runtime/build/ui-compat.json && \\',
+  '    node /tmp/operator/helper/build-workspace.mjs validate /neuralis /neuralis/node_modules/@neuralis/package-system /neuralis/package.json - /neuralis/_runtime/build/validate.json /tmp/operator/burn/burn.json && \\',
+  '    if [ "$tools" = yes ]; then apk del .operator-build; fi && rm -rf /root/.npm /root/.cache',
+];
 
 /**
  * The build inputs of THIS machine, derived and checked before a compose file
- * is written: the host manifest's `file:`/`link:` dependencies (slot order and
- * rules: `scripts/build/build-workspace.mjs`), the build lock a green build
- * exported to `<neuralisHome>/build/` (fed back when it was resolved over the
- * same tracked `pnpm-lock.yaml` and a local package exists), the private-scope
- * record beside it (fed HERE from the `.npmrc` and the kept lock before the
- * build can replace that lock; the folder is fed back whenever it holds one), and
- * `.env NEURALIS_BUILD_NPMRC`. Throws, naming every problem, so a rebuild
- * stops before Docker instead of failing minutes into the build.
+ * is written: the burn (`planBurn`; on the monorepo channel its files go to
+ * `<neuralisHome>/build/burn`), the private-scope record in
+ * `<neuralisHome>/build/` (fed HERE from the `.npmrc`, and from the build lock
+ * an older release kept there; the folder is handed to the build whenever it
+ * holds one), and `.env NEURALIS_BUILD_NPMRC`. On the monorepo channel a
+ * `file:`/`link:` line in the host manifest is refused by name: the image build
+ * builds no folder or tarball from package.json — `neuralis package install`
+ * installs one. Throws, naming every problem, so a rebuild stops before Docker
+ * instead of failing minutes into the build.
  */
 export function resolveBuildInputs(params: {
   hostDir: string;
-  repoRoot: string;
   neuralisHome: string;
   npmrcPath: string | undefined;
+  monorepo: boolean;
 }): BuildInputs {
   const errors: string[] = [];
-  const hostManifest = JSON.parse(readFileSync(join(params.hostDir, 'package.json'), 'utf-8')) as unknown;
-  const plan = planLocalSources(hostManifest, params.hostDir, { existsSync, statSync, realpathSync }, spell);
-  errors.push(...plan.errors);
+  if (params.monorepo) {
+    const hostManifest = JSON.parse(readFileSync(join(params.hostDir, 'package.json'), 'utf-8')) as { dependencies?: Record<string, unknown> };
+    for (const [name, spec] of Object.entries(hostManifest.dependencies ?? {})) {
+      if (isLocalSourceSpec(spec)) {
+        errors.push(`${name} (${String(spec)}) is a local package line in package.json — the image build builds no folder or tarball from it: delete the line, then \`neuralis package install ${String(spec).replace(/^(file|link):/, '')}\` while the host runs`);
+      }
+    }
+  }
+  const burned = planBurn(params.neuralisHome);
+  errors.push(...burned.problems);
+  const burn: BurnPlan = params.monorepo && burnsAnything(burned.plan) ? { ...burned.plan, contextDir: join(params.neuralisHome, 'build', 'burn') } : burned.plan;
 
   let npmrcFile: string | null = null;
   let npmrcText = '';
@@ -155,34 +324,36 @@ export function resolveBuildInputs(params: {
     }
   }
 
-  let buildLockDir: string | null = null;
   const lockDir = join(params.neuralisHome, 'build');
   const keptLock = join(lockDir, 'pnpm-lock.yaml');
-  const trackedLock = join(params.repoRoot, 'pnpm-lock.yaml');
+  // The record lives in `app/config` (the running host reads it there); the build reads the ONE
+  // file's copy in `build/` — `app/config` is never a build context.
+  const record = privateScopeRecordPath(join(params.neuralisHome, 'app'));
+  const buildCopy = join(lockDir, PRIVATE_SCOPES_FILE);
   let recordedScopes = 0;
-  try {
-    const lockTexts = existsSync(keptLock) ? [readFileSync(keptLock, 'utf-8')] : [];
-    recordedScopes = feedPrivateScopeRecord(lockDir, { npmrcText, lockTexts }).size;
-  } catch (err) {
-    errors.push(`the private-scope record: ${err instanceof Error ? err.message : String(err)}`);
+  if (!existsSync(record) && existsSync(buildCopy)) {
+    errors.push(`the private-scope record is still at ${buildCopy} only — \`${spell('upgrade --apply')}\` moves it to ${record}; or delete it if no scope of this machine is private any more`);
+  } else {
+    try {
+      const lockTexts = existsSync(keptLock) ? [readFileSync(keptLock, 'utf-8')] : [];
+      recordedScopes = feedPrivateScopeRecord(dirname(record), { npmrcText, lockTexts }).size;
+      if (recordedScopes > 0) {
+        const text = readFileSync(record, 'utf-8');
+        if (!existsSync(buildCopy) || readFileSync(buildCopy, 'utf-8') !== text) {
+          mkdirSync(lockDir, { recursive: true });
+          writeFileSync(`${buildCopy}.tmp`, text);
+          renameSync(`${buildCopy}.tmp`, buildCopy);
+        }
+      }
+    } catch (err) {
+      errors.push(`the private-scope record: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  if (plan.sources.length > 0 && existsSync(keptLock) && existsSync(trackedLock)) {
-    const recorded = existsSync(join(lockDir, 'tracked-lock.sha256'))
-      ? readFileSync(join(lockDir, 'tracked-lock.sha256'), 'utf-8').trim()
-      : '';
-    if (recorded === sha256Text(readFileSync(trackedLock, 'utf-8'))) buildLockDir = lockDir;
-  }
-  // The record must reach the build's scope check even when the lock is not used.
-  if (recordedScopes > 0) buildLockDir = lockDir;
 
   if (errors.length > 0) {
     throw new Error(`the build inputs are not usable:\n${errors.map((e) => `  - ${e}`).join('\n')}`);
   }
-  return {
-    localSources: plan.sources.map((s) => ({ slot: s.slot, name: s.name, contextDir: s.contextDir })),
-    buildLockDir,
-    npmrcFile,
-  };
+  return { burn, buildLockDir: recordedScopes > 0 ? lockDir : null, npmrcFile };
 }
 
 /**
@@ -201,9 +372,10 @@ export function communityImage(tag: string): string {
 export const OPERATOR_IMAGE_DIR = 'operator-image';
 
 /**
- * The operator packages of an npm install folder — every dependency line of its
- * `package.json` but `neuralis` itself (`{}` when it registers none) — or `null`
- * when the manifest is no install folder (the host package itself: the monorepo
+ * The dependency lines of an npm install folder's `package.json` but `neuralis`
+ * itself (`{}` when it has none) — the operator lines a release before the
+ * install record wrote, taken over by `takeOverOperatorLines` — or `null` when
+ * the manifest is no install folder (the host package itself: the monorepo
  * member, a public clone, the image's own `/neuralis`).
  */
 export function operatorDependencies(manifest: unknown): Record<string, string> | null {
@@ -217,31 +389,196 @@ export function operatorDependencies(manifest: unknown): Record<string, string> 
   );
 }
 
+/** The copy of an install folder's `package.json` the take-over makes before it changes a line — the way back. */
+export const PRE_RECORD_MANIFEST = 'package.json.pre-0.4.3';
+
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export type TakeOver = {
+  /** Lines moved into the install record and removed from package.json. */
+  taken: Array<{ name: string; line: string; state: InstallState }>;
+  /** Lines left where they are, each with the step that moves it. */
+  kept: Array<{ name: string; line: string; why: string }>;
+  /** The copy made first (null when nothing changed). */
+  backup: string | null;
+};
+
+/**
+ * The take-over of an npm install folder's operator lines (written by a release
+ * before the install record) into `<home>/app/config/packages.lock.json`, run by
+ * `setup --compose-only` once no offline upgrade is pending (the record's own
+ * upgrade writes the file first). Per line: a registry version becomes an
+ * `image-pending` row (`approvedBy: 'operator'`, origin `npm`); a `.tgz` is unpacked
+ * into its store folder `<home>/packages/cache/local/<name>/<version>`, pinned by
+ * its sha512 integrity and recorded `image-stale` (burned from that folder — the
+ * next `neuralis rebuild` installs its dependencies there); a folder
+ * stays, named, because it becomes a development copy only through `neuralis
+ * package install <folder>`. Before the first change `package.json` is copied
+ * to `package.json.pre-0.4.3`; the record is written before a line is removed,
+ * and a name the record already holds only loses its line, so a second run
+ * changes nothing; a record the running host wrote since the read
+ * (`replaceRecordIfUnchanged`) leaves every line where it is, named. The
+ * default role grants the old command recorded stay.
+ */
+export function takeOverOperatorLines(p: { installDir: string; neuralisHome: string; now?: Date }): TakeOver {
+  const manifestPath = join(p.installDir, 'package.json');
+  const text = readFileSync(manifestPath, 'utf-8');
+  const deps = operatorDependencies(JSON.parse(text) as unknown) ?? {};
+  const out: TakeOver = { taken: [], kept: [], backup: null };
+  if (Object.keys(deps).length === 0) return out;
+  const recordPath = installRecordPath(join(p.neuralisHome, 'app'));
+  const recordText = existsSync(recordPath) ? readFileSync(recordPath, 'utf-8') : null;
+  const parsed = parseInstallRecordFile(recordText, new Set());
+  if (!parsed.ok) {
+    for (const [name, line] of Object.entries(deps)) out.kept.push({ name, line, why: `the install record is unreadable (${parsed.problems.map((x) => x.message).join('; ')})` });
+    return out;
+  }
+  const held = new Set(parsed.file.packages.map((r) => r.name));
+  const approvedAt = (p.now ?? new Date()).toISOString();
+  const rows: InstallRecord[] = [];
+  for (const [name, line] of Object.entries(deps)) {
+    const path = line.replace(/^(file|link):/, '');
+    if (!isLocalSourceSpec(line)) {
+      if (!held.has(name)) {
+        rows.push({
+          name, kind: 'code', scope: { level: 'platform' }, source: { source: 'npm', package: name, version: line },
+          ...(EXACT_VERSION.test(line) ? { pin: { version: line } } : {}), state: 'image-pending', origin: 'npm', approvedAt, approvedBy: 'operator',
+        });
+      }
+      out.taken.push({ name, line, state: 'image-pending' });
+      continue;
+    }
+    if (!path.endsWith('.tgz')) {
+      out.kept.push({ name, line, why: `a folder is no pinned package — after the update: \`neuralis package install ${path}\` (a development copy the host serves), then delete this line` });
+      continue;
+    }
+    if (held.has(name)) {
+      out.taken.push({ name, line, state: 'image-stale' });
+      continue;
+    }
+    const tgz = isAbsolute(path) ? path : resolve(p.installDir, path);
+    const manifest = existsSync(tgz) ? (readTarballManifest(tgz) as { name?: unknown; version?: unknown } | null) : null;
+    if (!manifest || manifest.name !== name || typeof manifest.version !== 'string') {
+      out.kept.push({ name, line, why: `${tgz} is no readable packed ${name} — after the update: \`neuralis package install <a .tgz of ${name}>\`, then delete this line` });
+      continue;
+    }
+    const filename = `${name.replace(/^@/, '').replace('/', '-')}-${manifest.version}.tgz`;
+    const bytes = readFileSync(tgz);
+    const unpacked = unpackTarball(tgz, join(tmpdir(), 'neuralis-take-over'));
+    let contentHash: string;
+    let dir: string;
+    try {
+      contentHash = treeContentHash(unpacked.root);
+      dir = pluginCacheLeaf('local', name, manifest.version);
+      const target = pluginCacheDir(p.neuralisHome, dir);
+      if (existsSync(target) && treeContentHash(target) !== contentHash) {
+        out.kept.push({ name, line, why: `${target} already holds other bytes — remove that folder or the line, then \`neuralis package install ${tgz}\`` });
+        continue;
+      }
+      if (!existsSync(target)) {
+        mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+        cpSync(unpacked.root, target, { recursive: true, verbatimSymlinks: true });
+      }
+    } finally {
+      unpacked.cleanup();
+    }
+    rows.push({
+      name, kind: 'code', scope: { level: 'platform' }, source: { source: 'upload', filename }, origin: 'local', dir,
+      pin: { integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`, version: manifest.version },
+      contentHash, state: 'image-stale', approvedAt, approvedBy: 'operator',
+    });
+    out.taken.push({ name, line, state: 'image-stale' });
+  }
+  if (out.taken.length === 0) return out;
+
+  if (rows.length > 0) {
+    const written = serializeInstallRecordFile({ ...parsed.file, packages: [...parsed.file.packages, ...rows] }, new Set());
+    if (!written.ok || written.text === undefined) {
+      const why = written.ok ? 'no text' : written.problems.map((x) => `${x.name ?? x.index}: ${x.message}`).join('; ');
+      throw new Error(`the install record would break its rules: ${why} — nothing was taken over`);
+    }
+    if (!replaceRecordIfUnchanged(recordPath, recordText, written.text)) {
+      for (const { name, line } of out.taken) out.kept.push({ name, line, why: RECORD_CHANGED });
+      out.taken = [];
+      return out;
+    }
+  }
+  const backup = join(p.installDir, PRE_RECORD_MANIFEST);
+  if (!existsSync(backup)) copyFileSync(manifestPath, backup);
+  out.backup = backup;
+  let next = text;
+  for (const { name, line } of out.taken) {
+    const pattern = new RegExp(`^[ \\t]*${escapeRegExp(JSON.stringify(name))}[ \\t]*:[ \\t]*${escapeRegExp(JSON.stringify(line))}[ \\t]*,?[ \\t]*\\r?\\n`, 'm');
+    next = next.replace(pattern, '');
+  }
+  next = next.replace(/,(\s*\n[ \t]*\})/g, '$1');
+  const left = operatorDependencies(JSON.parse(next) as unknown) ?? {};
+  const expected = Object.keys(deps).filter((n) => !out.taken.some((t) => t.name === n));
+  if (Object.keys(left).sort().join('\0') !== expected.sort().join('\0')) {
+    throw new Error(`package.json could not be rewritten line by line (expected ${expected.join(', ') || 'no'} operator line(s) to stay) — it is unchanged; ${backup} is the copy`);
+  }
+  replaceFile(manifestPath, next);
+  return out;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Why a script's record write stood down: the running host wrote the record between the read and the write. */
+export const RECORD_CHANGED = 'the install record changed while this command read it (the running host approved or removed a package) — nothing was written over it; run the command again';
+
+/**
+ * The install record written by a host script, which shares no lock with the
+ * running host (its writes ride an in-process chain, `platformPackages.ts`
+ * `serial`): the text is staged, the record re-read right before the rename,
+ * and a record that is no longer `readText` (null = absent) is left as it is —
+ * false. The window left is the one between that re-read and the rename.
+ */
+export function replaceRecordIfUnchanged(path: string, readText: string | null, text: string): boolean {
+  if (text.length < 3) throw new Error(`refusing to write an empty ${path}`);
+  mkdirSync(dirname(path), { recursive: true });
+  const staged = join(dirname(path), `.${basename(path)}.tmp`);
+  writeFileSync(staged, text, 'utf-8');
+  const now = existsSync(path) ? readFileSync(path, 'utf-8') : null;
+  if (now !== readText) {
+    rmSync(staged, { force: true });
+    return false;
+  }
+  renameSync(staged, path);
+  return true;
+}
+
+/** Write through a sibling temp file and a rename: a reader never sees half a file. */
+function replaceFile(path: string, text: string): void {
+  if (text.length < 3) throw new Error(`refusing to write an empty ${path}`);
+  mkdirSync(dirname(path), { recursive: true });
+  const staged = join(dirname(path), `.${basename(path)}.tmp`);
+  writeFileSync(staged, text, 'utf-8');
+  renameSync(staged, path);
+}
+
 export type OperatorImage = {
   /**
-   * `neuralis-<project>:<release tag>-<hash of the context>` — a new operator
-   * set or release is a new name, so a stale derived image is visibly stale in
+   * `neuralis-<project>:<release tag>-<hash of the context>` — a new burn set
+   * or release is a new name, so a stale derived image is visibly stale in
    * `docker images`, and an unchanged one builds from cache.
    */
   name: string;
   /** The generated build context directory. */
   contextDir: string;
-  /** Its files, name → text: the Dockerfile, `operator.json`, the build helper. */
+  /** Its files, name → text: the Dockerfile, `burn.json`, the npm lock, the build helper. */
   files: Readonly<Record<string, string>>;
 };
 
 /**
  * The derived image of an npm install folder: the release image this install
- * runs, plus the packages its own validated `package.json` registers — nothing
- * else (never an env list). The Dockerfile names one stage per local source
- * slot (`build.localSources`, the same slots and named contexts as the
- * monorepo build) and the private-scope record; one layer, as root, runs the
- * build helper's `operator-install` with a build-tools layer for native
- * dependencies and the `.npmrc` as a BuildKit secret. `null` when the folder
- * registers no operator package: then there is nothing to build.
+ * runs, plus the burn (`build.burn`) — nothing else. The Dockerfile names the
+ * `trees` (the store root) and private-scope-record stages (named contexts) and runs the
+ * shared burn layer (`BURN_RUN_LINES`). `null` when there is nothing to burn:
+ * then the install runs the release image as it is.
  */
 export function planOperatorImage(p: {
-  installManifest: unknown;
   contextDir: string;
   composeProject: string;
   imageTag: string;
@@ -249,33 +586,29 @@ export function planOperatorImage(p: {
   /** `scripts/build/build-workspace.mjs` of the installed host package — copied, never generated; read only when there is an image to build. */
   readBuildHelper: () => string;
 }): OperatorImage | null {
-  const deps = operatorDependencies(p.installManifest);
-  if (!deps || Object.keys(deps).length === 0) return null;
-  const slots = p.build.localSources.map((s) => s.slot);
-  const lock = p.build.buildLockDir !== null;
+  if (!burnsAnything(p.build.burn)) return null;
+  const context = burnContextFiles(p.build.burn);
   const dockerfile = [
     '# syntax=docker/dockerfile:1',
     '# GENERATED by `neuralis setup --compose-only` — do not hand-edit; `neuralis rebuild`',
-    '# regenerates and builds it. The release image this install runs, plus the operator',
-    "# packages its package.json registers (operator.json), installed by the build helper's",
+    '# regenerates and builds it. The release image this install runs, plus the pinned',
+    "# packages of the install record (burn.json), installed by the build helper's",
     '# operator-install into /neuralis/_operator and linked into /neuralis/node_modules.',
+    '# Its inputs are bind-mounted into the one RUN from the stages below, never copied.',
     `FROM ${communityImage(p.imageTag)} AS release`,
-    ...slots.map((s) => `FROM scratch AS localpkg${s}`),
-    ...(lock ? ['FROM scratch AS buildlock'] : []),
+    'FROM scratch AS trees',
+    'FROM scratch AS buildlock',
+    'FROM scratch AS burn',
+    `COPY ${Object.keys(context).join(' ')} /`,
+    'FROM scratch AS burnhelper',
+    'COPY build-workspace.mjs /',
     'FROM release',
     'USER root',
-    'COPY operator.json build-workspace.mjs /tmp/operator/',
-    ...slots.map((s) => `COPY --from=localpkg${s} / /tmp/operator/slots/${s}/`),
-    ...(lock ? ['COPY --from=buildlock / /tmp/operator/buildlock/'] : []),
-    'RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \\',
-    '    apk add --no-cache --virtual .operator-build python3 make g++ && \\',
-    '    node /tmp/operator/build-workspace.mjs operator-install /tmp/operator /neuralis /root/.npmrc && \\',
-    '    apk del .operator-build && rm -rf /tmp/operator /root/.npm /root/.cache',
+    ...BURN_RUN_LINES,
     'USER nextjs',
     '',
   ].join('\n');
-  const operatorJson = `${JSON.stringify({ dependencies: deps }, null, 2)}\n`;
-  const files = { Dockerfile: dockerfile, 'operator.json': operatorJson, 'build-workspace.mjs': p.readBuildHelper() };
+  const files = { Dockerfile: dockerfile, ...context, 'build-workspace.mjs': p.readBuildHelper() };
   const hash = sha256Text(Object.entries(files).map(([name, text]) => `${name}\0${text}`).join('\0')).slice(0, 12);
   return { name: `neuralis-${p.composeProject}:${p.imageTag}-${hash}`, contextDir: p.contextDir, files };
 }
@@ -299,20 +632,21 @@ export function hostReachableUrl(url: string, mode: 'native' | 'docker'): string
 }
 
 /**
- * A build block's inputs: one named context per local package source and the
- * build-state folder, each overriding the Dockerfile stage of its name, and the
- * `.npmrc` secret — shared by the monorepo build and the derived image.
+ * A build block's inputs: the burn's folders and the build-state folder, each
+ * overriding the Dockerfile stage of its name, and the `.npmrc` secret —
+ * shared by the monorepo build and the derived image.
  */
 function buildInputLines(build: BuildInputs): string[] {
   const lines: string[] = [];
   const contexts = [
-    ...build.localSources.map((s) => [`localpkg${s.slot}`, s.contextDir, s.name] as const),
-    ...(build.buildLockDir ? [['buildlock', build.buildLockDir, 'the exported build lock + private-scope record'] as const] : []),
+    ...(build.burn.contextDir ? [['burn', build.burn.contextDir, 'burn.json'] as const] : []),
+    ...(build.burn.treesDir ? [['trees', build.burn.treesDir, 'the stored trees the burn installs'] as const] : []),
+    ...(build.buildLockDir ? [['buildlock', build.buildLockDir, 'the private-scope record'] as const] : []),
   ];
   if (contexts.length > 0) {
     lines.push(
-      '      # Local package sources (file: dependencies of package.json) and the',
-      '      # build-state folder, each overriding the Dockerfile stage of its name.',
+      '      # The burn (the install record\'s pinned packages) and the build-state',
+      '      # folder, each overriding the Dockerfile stage of its name.',
       '      additional_contexts:',
       ...contexts.map(([key, dir, what]) => `        ${key}: ${JSON.stringify(dir)} # ${what}`),
     );
@@ -505,6 +839,17 @@ export function cloudflaredServiceLines(tunnelDirOnHost: string): string[] {
   ];
 }
 
+/**
+ * The app service's seccomp profile, written beside the compose file: Docker's
+ * default profile (pinned moby commit, named in the file's rule comments) plus
+ * THREE argument-filtered rules — `unshare(CLONE_NEWUSER|CLONE_NEWNS)` and the two
+ * mount flag words the sandbox helper's `--private-tmp` calls — so a confined
+ * command can have its level's own `/tmp`. ⛔ Never an unconditional
+ * `unshare`/`mount` allow, never `seccomp=unconfined` or `apparmor=unconfined`:
+ * the unconditional form hands every confined command namespace-root.
+ */
+export const SECCOMP_PROFILE_FILE = 'seccomp-private-tmp.json';
+
 export function buildComposeContent(input: ComposeEmitInput, stamp: { date: string; version: string }): string {
   const m = input.machine;
   const lines: string[] = [
@@ -536,13 +881,15 @@ export function buildComposeContent(input: ComposeEmitInput, stamp: { date: stri
       '      args:',
       '        NEURALIS_VERSION: ${NEURALIS_VERSION:-0.0.0-dev}',
       '        NEURALIS_REVISION: ${NEURALIS_REVISION:-unknown}',
+      // The record's pinned packages over the built image (`neuralis rebuild` burns them).
+      ...(input.build.burn.contextDir ? ['      target: burned'] : []),
     );
     lines.push(...buildInputLines(input.build));
   } else {
     if (!input.imageTag) throw new Error('image-channel compose needs the recorded NEURALIS_IMAGE_TAG; none was resolved.');
     if (input.operatorImage) {
       lines.push(
-        '    # The operator packages of package.json over the release image — the',
+        '    # The install record\'s pinned packages over the release image — the',
         `    # generated ${OPERATOR_IMAGE_DIR}/ context; \`neuralis rebuild\` builds it.`,
         '    build:',
         `      context: ${JSON.stringify(input.operatorImage.contextDir)}`,
@@ -555,6 +902,12 @@ export function buildComposeContent(input: ComposeEmitInput, stamp: { date: stri
   }
 
   lines.push(`    user: "${input.uid}:${input.gid}"`);
+  lines.push(
+    '    # Docker\'s default seccomp profile + the sandbox helper\'s private-/tmp',
+    '    # namespace rule (argument-filtered), written beside this file by setup.',
+    '    security_opt:',
+    `      - seccomp=./${SECCOMP_PROFILE_FILE}`,
+  );
 
   if (input.dockerGid !== null) {
     lines.push(
@@ -601,10 +954,12 @@ export function buildComposeContent(input: ComposeEmitInput, stamp: { date: stri
     '    volumes:',
     `      - ${input.neuralisHome}/app:${IMAGE_DATA_HOME}/app`,
     `      - ${input.neuralisHome}/projects:${IMAGE_DATA_HOME}/projects`,
-    '      # Checkpoints (boot-time format raises, `upgrade --apply`, a restore) are',
-    '      # the way back one build: on the host, never in the writable layer a',
-    '      # recreate or `run --rm` discards.',
+    '      # Checkpoints (the way back one build) and the bytes of the packages installed while the host',
+    '      # runs: on the host, never in the writable layer a recreate or `run --rm` discards.',
     `      - ${input.neuralisHome}/checkpoints:${IMAGE_DATA_HOME}/checkpoints`,
+    `      - ${input.neuralisHome}/packages:${IMAGE_DATA_HOME}/packages`,
+    '      # Each member\'s temp folder per project (`tmp/<project>/<member>`): kept across a recreate.',
+    `      - ${input.neuralisHome}/tmp:${IMAGE_DATA_HOME}/tmp`,
     '      # machine-core: host Docker socket so MachineSessionManager can spawn',
     '      # per-user Webtop containers. Remove to disable the machine widget.',
     '      - /var/run/docker.sock:/var/run/docker.sock',

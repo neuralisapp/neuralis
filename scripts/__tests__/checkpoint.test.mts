@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCheckpoint } from '@neuralis/package-system/data';
 import { checkOffline, checkpointsArePersistent, httpProbe, type ComposeAnswer, type OfflineProbes, type ProbeAnswer } from '../checkpoint.mts';
+import { appAnswersOn } from '../cli/upgradeLines.mts';
 import { ensureCompanion, parseComposeServices, readComposeStack, stopCompanion, type DockerExec } from '../host-broker/helper.mts';
 import { buildComposeContent, NO_BUILD_INPUTS } from '../setup/compose.mts';
 import { qdrantImageRef } from '../setup/qdrantVersion.mts';
@@ -66,6 +67,15 @@ describe('the offline decision', () => {
     const p = probes({ http: { [LOOPBACK]: { kind: 'answered' } } });
     expect(await checkOffline(OPTS, p)).toEqual({ offline: false, reason: `the app answers on ${LOOPBACK}` });
     expect(p.composeCalls).toBe(0);
+  });
+
+  it('the desktop reads that refusal back to its address (`appAnswersOn`), inside the apply\'s error text; another refusal names none', async () => {
+    const verdict = await checkOffline(OPTS, probes({ http: { [LOOPBACK]: { kind: 'answered' } } }));
+    const reason = verdict.offline ? '' : verdict.reason;
+    expect(appAnswersOn(`exit 1 — Refusing to upgrade: ${reason}. Stop the app first, then run this again.`)).toBe('http://127.0.0.1:3100');
+    const other = await checkOffline(OPTS, probes({ compose: svc(['qdrant', 'neuralis']) }));
+    expect(appAnswersOn(other.offline ? '' : other.reason)).toBeNull();
+    expect(appAnswersOn('the app answers on nowhere')).toBeNull();
   });
 
   it('refuses while compose shows the neuralis service running, even with the port silent', async () => {

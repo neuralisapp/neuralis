@@ -5,11 +5,9 @@
 ```bash
 neuralis mount add HOST_PATH [--slug NAME] [--project ID]   # a data source
 neuralis mount add HOST_PATH --neuralis [--with-docker]         # the /neuralis overlay
-neuralis mount add HOST_PATH --pkg PACKAGE_NAME               # a package folder
 neuralis mount list [--project ID]
 neuralis mount remove SLUG [--project ID]
 neuralis mount remove --neuralis
-neuralis mount remove --pkg PACKAGE_NAME
 ```
 
 Without `--project`, `list` shows every project's attachments and `remove` checks every
@@ -63,30 +61,21 @@ capability: anything that can reach the socket can control the daemon.
 
 ## Package folders
 
-The live-edit lane for a package already registered and installed. The folder is BOUND
-onto `/neuralis/node_modules/<name>` — over the copy the image installed — so discovery,
-CJS `require` and ESM `import` find it exactly where they found that copy. Its own
-`node_modules/` is masked by an anonymous volume that starts from the dependencies the
-image deployed for the package, so it resolves the image's ONE kernel and ONE React and
-never a dev checkout's links. The tool pre-creates the mask's mountpoint as you, so Docker
-never creates it as root inside your folder. It also writes the `/mounts/<slug>` bind and
-its host pair, for a source rooted at the folder. A name that is not a host dependency is
-inert until `neuralis pkg add` registers it (the tool says which case you are in) —
-see `own-packages.md`.
+A package folder is no mount kind and usually needs none: `neuralis package install FOLDER` packs
+it on the client's machine and uploads the packed copy (`own-packages.md`). Only a folder the HOST
+itself reads (`neuralis package install --on-server PATH`) needs one in Docker — a data mount first
+(`mount add HOST_PATH --slug NAME`), then the install names `/mounts/NAME`. `--pkg` is gone and refuses by name. An override written by an older host may
+still carry a `NEURALIS_PKG_LINKS` line, a `NODE_PATH` fallback, or a package bind onto
+`/neuralis/node_modules/<name>` with its anonymous mask; nothing reads the first two, and the bind
+shadows the image's copy of that package — `mount remove SLUG` drops only the `/mounts/SLUG` pair,
+so delete those lines from `docker-compose.override.yml` and recreate (`docker compose up -d`).
 
-**`--pkg` and a plain data mount are not alternatives, and `--pkg` does both jobs:** the
-`/mounts/<slug>` bind it writes carries its `NEURALIS_MOUNT_<slug>` / `NEURALIS_MOUNT_HOST_<SLUG>`
-pair. That pair is not decoration: it is how a source rooted at the mount derives its
-host path. Without it the operator has to type `hostRoot` into the source by hand, an
-explicit value wins over every derivation, and a wrong one persists with nothing
-validating it. You cannot get the pair by running a data mount over the same slug
-afterwards — both add forms refuse a container path that already exists. **A mount slug
-may contain `-`, and the metadata names normalise it to `_`** (`my-pkg` →
-`NEURALIS_MOUNT_HOST_MY_PKG`); the two sides agree, so do not "fix" one of them.
-
-An override written by an older host may still carry a `NEURALIS_PKG_LINKS` line and a
-`NODE_PATH` fallback. Nothing reads either; `mount add <dir> --pkg <name>` gives that folder
-its bind.
+**A data mount carries its `NEURALIS_MOUNT_<slug>` / `NEURALIS_MOUNT_HOST_<SLUG>` pair.** That
+pair is not decoration: it is how a source rooted at the mount derives its host path. Without it
+the operator has to type `hostRoot` into the source by hand, an explicit value wins over every
+derivation, and a wrong one persists with nothing validating it. Both add forms refuse a container
+path that already exists. **A mount slug may contain `-`, and the metadata names normalise it to
+`_`** (`my-pkg` → `NEURALIS_MOUNT_HOST_MY_PKG`); the two sides agree, so do not "fix" one of them.
 
 ## Removing
 
@@ -97,10 +86,6 @@ run, and an empty generated file would only invite hand-edits.
 A removed mount leaves its attached source behind, now pointing at nothing. Detach it
 from the Files UI too, or it reports as errored — per-source isolation means only that
 one row breaks, not the whole drive.
-
-**`mount remove --pkg <name>` alone leaves the package registered.** It drops both binds,
-the mask and the host pair; the dependency line survives it, and the next start loads the
-image's installed copy. `pkg remove` takes out both the line and the mount.
 
 ## A source over a folder of skills
 

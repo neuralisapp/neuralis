@@ -134,8 +134,8 @@ async function check(ctx: OfflineUpgradeContext): Promise<OfflineUpgradePlan> {
 }
 
 export default {
-  id: HOST_DATA_FORMATS.credential.upgrade.id,
-  kinds: [{ kind: HOST_DATA_FORMATS.credential.kind, to: HOST_DATA_FORMATS.credential.version }],
+  id: HOST_DATA_FORMATS.credential.upgrade[0].id,
+  kinds: [{ kind: HOST_DATA_FORMATS.credential.kind, to: HOST_DATA_FORMATS.credential.upgrade[0].to }],
   dryRun: check,
   // Nothing to rewrite: the command refuses before the apply while the dry run blocks, and this re-check
   // keeps that true for a direct call too.

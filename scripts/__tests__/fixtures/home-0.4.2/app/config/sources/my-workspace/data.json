@@ -1,0 +1,682 @@
+{
+  "source": "data",
+  "scope": {
+    "kind": "project"
+  },
+  "connection": {
+    "kind": "host",
+    "config": {
+      "root": "data",
+      "hostRoot": "/tmp/up042/home/projects/my-workspace/data"
+    }
+  },
+  "permissions": {
+    "default": {
+      "read": true,
+      "write": true,
+      "exec": false
+    },
+    "paths": [
+      {
+        "pattern": "data://agent-core/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/*/**",
+        "permissions": {
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/**",
+        "permissions": {
+          "write": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/**",
+        "permissions": {
+          "write": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/*.json",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/*/*.json",
+        "permissions": {
+          "read": true
+        },
+        "users": [
+          "$owner"
+        ],
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/memory/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/connectors/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/rules/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/*.json",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/conversations/**",
+        "permissions": {
+          "read": true
+        },
+        "users": [
+          "$owner"
+        ],
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**",
+        "permissions": {
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/conversations/**",
+        "permissions": {
+          "write": true
+        },
+        "users": [
+          "$owner"
+        ],
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**",
+        "permissions": {
+          "write": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/$self/conversations/_staging",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/$self/conversations/_staging/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/messages.jsonl",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/meta.json",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/SUMMARY.md",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/summary.md",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/_summary-revisions/**",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/shells/*/output.jsonl",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/conversations/**/inbox/*.json",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/workflows/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/workflows/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/workflows/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/workflows/*/runs/**",
+        "permissions": {
+          "write": false
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/workflows/*/instruction-revisions/**",
+        "permissions": {
+          "write": false
+        },
+        "floor": true
+      },
+      {
+        "pattern": "data://agent-core/*/plans/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/plans/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/plans/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/memory/**",
+        "permissions": {
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/*/memory/**",
+        "permissions": {
+          "read": false,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/memory/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/memory/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/channels/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/channels/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/git-remotes/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/git-remotes/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/logs",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/logs/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/logs",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/logs",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/*/logs/**",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://agent-core/$self/logs",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/$self/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/logs",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/*/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://agent-core/connectors/**",
+        "permissions": {
+          "read": true,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://admin/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://admin/audit",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://admin/audit/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://admin/audit",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://admin/audit/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://admin/logs",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://admin/logs/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://admin/logs",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://admin/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://brain-core/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://brain-core/logs",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://brain-core/logs/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://brain-core/logs",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://brain-core/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://brain-core/_pending/**",
+        "permissions": {
+          "read": false,
+          "write": false,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://brain-core/_pending/**",
+        "permissions": {
+          "read": true,
+          "write": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://machine-core/**",
+        "permissions": {
+          "read": true,
+          "write": true,
+          "exec": false
+        }
+      },
+      {
+        "pattern": "data://machine-core/audit",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://machine-core/audit/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://machine-core/audit",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://machine-core/audit/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://machine-core/logs",
+        "permissions": {
+          "read": false
+        }
+      },
+      {
+        "pattern": "data://machine-core/logs/**",
+        "permissions": {
+          "read": false,
+          "write": false
+        }
+      },
+      {
+        "pattern": "data://machine-core/logs",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      },
+      {
+        "pattern": "data://machine-core/logs/**",
+        "permissions": {
+          "read": true
+        },
+        "priority": 2,
+        "override": true
+      }
+    ]
+  },
+  "description": "Project data zone — agent memory, conversations, runtime output, and audit logs.",
+  "sync": {
+    "exclude": [
+      "node_modules/**",
+      "**/node_modules/**",
+      ".git/**",
+      "**/.git/**",
+      ".brain-store/**",
+      "**/.brain-store/**",
+      "__pycache__/**",
+      "**/__pycache__/**",
+      ".next/**",
+      "**/.next/**",
+      "dist/**",
+      "**/dist/**",
+      "build/**",
+      "**/build/**",
+      "*.lock",
+      "**/*.lock",
+      "*.tsbuildinfo",
+      "**/*.tsbuildinfo",
+      "*.wasm",
+      "**/*.wasm",
+      ".env",
+      "**/.env",
+      ".env.*",
+      "**/.env.*",
+      "*.pem",
+      "**/*.pem",
+      "*.key",
+      "**/*.key",
+      "id_rsa",
+      "**/id_rsa",
+      "id_ed25519",
+      "**/id_ed25519",
+      "credentials/**",
+      "**/credentials/**",
+      ".DS_Store",
+      "**/.DS_Store",
+      "**/logs/**",
+      "**/audit/**",
+      "brain-core/_pending/**",
+      "agent-core/*/usage/**",
+      "agent-core/codex-usage.json"
+    ],
+    "trigger": "auto",
+    "alwaysActive": true,
+    "lastSync": "2026-12-09T19:37:36.225Z",
+    "status": "active",
+    "checkpoint": "2026-12-09T19:34:16.326Z",
+    "lastSyncResult": {
+      "filesAdded": 0,
+      "filesUpdated": 2,
+      "filesRemoved": 0,
+      "chunksRemoved": 0,
+      "filesSkipped": 0,
+      "durationMs": 133,
+      "embeddingDegraded": [
+        "disabled"
+      ]
+    },
+    "stats": {
+      "indexedCount": 2,
+      "unindexedCount": 0,
+      "filesCount": 2,
+      "computedAt": "2026-12-09T19:34:16.386Z"
+    }
+  },
+  "createdAt": "2026-12-09T19:30:30.362Z",
+  "updatedAt": "2026-12-09T19:37:36.225Z",
+  "createdBy": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "declaredRepairVersion": 1,
+  "baselineRepairVersion": 5,
+  "formatVersion": 8
+}

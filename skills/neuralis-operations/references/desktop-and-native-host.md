@@ -15,7 +15,7 @@ there `up`, `down` and `status` run precompiled, with no TypeScript runner resid
 data home is `NEURALIS_HOME`, unchanged from Docker: the same `~/.neuralis` tree, its projects
 and records; the desktop app's `.env` is `<NEURALIS_HOME>/app/config/.env`, which its first start
 writes (`setup --native --yes`, asking nothing in the terminal). Everything listens on
-`NEURALIS_BIND_HOST` — `127.0.0.1` — and Qdrant on loopback too. `up` ends before starting anything with
+`NEURALIS_BIND_HOST` — `127.0.0.1` — and Qdrant on loopback too. A code package for a project, a user or an agent needs a Linux host: on Windows and macOS it installs only `--scope platform`, and a Linux host whose Node.js sits in a home folder (nvm) answers `runner_unsupported` until Node.js is installed under `/usr` or `/opt`. `up` ends before starting anything with
 11 when another host holds the home (and prints a `locked` line naming it), 12 when the stored data
 needs `neuralis upgrade --apply`, 13 when the home has no owner yet, 15 when a Docker install set the
 home up (no desktop `.env` yet), 10 when a port is taken; 14 when a child keeps dying. A home a release

@@ -1,0 +1,86 @@
+{
+  "input": {
+    "dependenciesHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "packages": [
+      {
+        "name": "up",
+        "kind": "code",
+        "scope": {
+          "level": "platform"
+        },
+        "source": {
+          "source": "upload",
+          "filename": "up-1.0.0.tgz"
+        },
+        "origin": "local",
+        "pin": {
+          "version": "1.0.0",
+          "integrity": "sha512-BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
+        },
+        "contentHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "installed",
+        "approvedAt": "2026-11-20T00:00:00.000Z",
+        "approvedBy": "owner"
+      },
+      {
+        "name": "notes",
+        "kind": "declarative",
+        "scope": {
+          "level": "project",
+          "projectId": "p1"
+        },
+        "source": {
+          "source": "path",
+          "path": "/w/notes"
+        },
+        "origin": "local",
+        "dir": "local/notes/1.0.0",
+        "contentHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "state": "installed",
+        "approvedAt": "2026-11-20T00:00:00.000Z",
+        "approvedBy": "owner"
+      },
+      {
+        "name": "@acme/a",
+        "kind": "code",
+        "scope": {
+          "level": "platform"
+        },
+        "source": {
+          "source": "npm",
+          "package": "@acme/a",
+          "version": "1.0.0"
+        },
+        "origin": "npm",
+        "pin": {
+          "version": "1.0.0",
+          "integrity": "sha512-BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
+        },
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "state": "installed",
+        "approvedAt": "2026-11-20T00:00:00.000Z",
+        "approvedBy": "owner"
+      },
+      {
+        "name": "@acme/img",
+        "kind": "code",
+        "scope": {
+          "level": "platform"
+        },
+        "source": {
+          "source": "npm",
+          "package": "@acme/img"
+        },
+        "origin": "npm",
+        "pin": {
+          "version": "2.0.0",
+          "integrity": "sha512-BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
+        },
+        "contentHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "state": "image",
+        "approvedAt": "2026-11-20T00:00:00.000Z",
+        "approvedBy": "operator"
+      }
+    ]
+  }
+}

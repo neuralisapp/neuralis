@@ -39,8 +39,8 @@ wrote `~/.neuralis/device/device.json`; `device install`, or `device run`, moves
 
 The allowlist ships with **no folder**. That denies every host folder until the device's owner
 names the paths it may reach: "not configured" never means "unlimited". Its `exec` list starts
-with only the folders of the Node and the CLI `dist` the device runs (read and run, printed by
-`install`). Only then does an administrator's kill switch matter, and the roles that may use it.
+with only the folders of the Node, its npm and the CLI `dist` the device runs (read and run,
+printed by `install`; npm packs a package folder). Only then does an administrator's kill switch matter, and the roles that may use it.
 
 **No grant reaches the device's own credentials** — the device folder (`~/.neuralis/device`:
 every host's link secret, the local secret, the ceiling), the CLI sign-in folder (`cliHome()`,
@@ -50,15 +50,21 @@ file requests answer them like a path outside the ceiling, and a command or term
 another member never reaches them, even under `grant ~ --others exec` (on Linux such a folder is
 handed to that command split around them: `ls ~` itself is refused there, everything below
 works). The owner's own sandboxed commands and terminal never reach the device folder either
-(the same split on Linux); the sign-in folder and the service file stay reachable to them.
+(the same split on Linux); the sign-in folder and the service file stay reachable to them — except
+the owner's own agent command whose paths the host judges in the sandbox (a Linux device without an
+approved unsandboxed start, on a broker that names `exec.ownerSandboxed`): it runs with the owner's
+folders, read and write as granted, never without the sandbox, and with EVERY protected path masked
+as for another member. `neuralis package install ./FOLDER` run there names a folder outside them
+with its grant line, `neuralis device grant <folder>`.
 **Nor does a grant reach the host's own data** in the same home — `app/` (keys, users, sessions,
-platform config, logs), `projects/` (every project's conversations and packages), `checkpoints/`,
+platform config, logs), `projects/` (every project's conversations and packages), `tmp/` (every
+member's shell temp folder per project), `checkpoints/`,
 `qdrant-backups/`, `build/` and `qdrant-version.json`: file requests answer all of them like a path
 outside the ceiling, for every caller, and a command or terminal run for another member never
-reaches them. The owner's own commands and terminal never reach `app/` and the backups either,
-with two exceptions: `projects/` stays theirs (a native host runs its owner's approved unsandboxed shell in
-the project's own folder, as a container does), and an installed package under
-`app/packages/node_modules` that the host names for the owner's command is read and run there,
+reaches them. The owner's own commands and terminal never reach `app/`, `packages/` and the backups either,
+with two exceptions: `projects/` and `tmp/` stay theirs (a native host runs its owner's approved unsandboxed shell in
+the project's own folder, as a container does), and an installed package's store folder
+under `packages/cache` that the host names for the owner's command is read and run there,
 never written. `device grant` refuses a folder inside any of them; `device-scratch/`,
 `device-requests/`, `device-shells/` and `launch/` stay reachable. The admin pages, the app's own sources (`data://`, `packages://`, `app://`) and
 `pnpm neuralis:*` still reach them. Each device protects its OWN resolved home (`NEURALIS_HOME` if
@@ -196,14 +202,27 @@ neuralis device grant --mcp ID_OR_HASH --revoke # take an approval back; a runni
 neuralis device grant --mcp-standing [--device ID] [--revoke]  # start YOUR OWN runs from that pairing's host without asking
 ```
 
-- `status` prints, under each waiting command, what the yes allows on this machine: on a
-  device the command may run that program, sandboxed, and read that folder, plus the folders you
-  already allowed (an MCP server never starts without the sandbox); another member's run starts only sandboxed in a folder you opened to
-  others. The approval binds the command line, not the files it runs, what `npx -y` downloads
-  or which program `PATH` finds.
+- `status` prints, under each waiting command, how it starts and what the yes allows on this
+  machine: in the sandbox, the command may run that program and read that folder, plus the
+  folders you allow this workspace (one allowed later joins at the server's next start); a row marked WITHOUT the sandbox (your own start from the
+  browser, on a pairing you allowed with `--unconfined`) runs as you once approved — that approval
+  also covers the sandboxed start, never the reverse, and the standing approval never starts one
+  without the sandbox. Another member's run starts only sandboxed in a folder you opened to
+  others. On Windows a launcher such as `npx.cmd` starts through PowerShell, and its folder
+  (read and run, inside the sandbox) is named in the row; an argument holding a character
+  `cmd.exe` re-reads (`% ! ^ & | < > "`, a line break) is refused — start the program directly.
+  The approval binds the command line, not the files it runs, what `npx -y` downloads or which
+  program `PATH` finds.
 - Approval alone opens that program and start folder for that one command (no `exec` root,
-  nothing for the shell or another command). Taking the folder back does not stop an approved
-  command — remove its approval.
+  nothing for the shell or another command). A sandboxed command you approved and run yourself
+  also reads, and runs programs from, the folders you allowed that pairing, attached as a source
+  or not — never to write, never under the standing approval, never for another member's run. A
+  running one stops within 30 s when you take such a folder back or remove its approval; taking
+  only its START folder back does not stop it — remove its approval.
+- A command that ended by itself or never connected is listed by `status` on its `stopped` lines ("N MCP server(s) stopped by
+  themselves") with its last output (a secret value it printed as it is shows as `[secret:NAME]`); that row
+  stays on the machine and the agent never gets the text. The row goes when the command starts
+  again, and after 7 days.
 - The standing approval is off by default, per pairing, and never covers another member's run or
   a command an agent activated: anything acting with your sign-in can otherwise bind any
   command here, and it starts again at every later conversation. Every start under it is a

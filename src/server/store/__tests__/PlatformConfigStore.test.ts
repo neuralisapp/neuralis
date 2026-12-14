@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync } from 'n
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PlatformConfigStore, ConfigPatchError } from '../PlatformConfigStore';
+import { PlatformConfigStore, ConfigPatchError, validateConfigValue } from '../PlatformConfigStore';
 import { HOST_CONFIG_DECLARER, HOST_CONFIG_SETTINGS } from '../../config/hostConfigSettings';
 import type { PackageConfigSetting } from '@neuralis/package-system/contracts';
 
@@ -339,5 +339,33 @@ describe('singleton is globalThis-anchored, not module-local', () => {
     expect(second).not.toBe(first);
     expect(second.listRegisteredKeys()).toEqual([]);
     rmSync(home, { recursive: true, force: true });
+  });
+});
+
+describe('validateConfigValue — options, multiple, format', () => {
+  const refused = (schema: Parameters<typeof validateConfigValue>[1], value: unknown): string | null => {
+    try {
+      validateConfigValue('k', schema, value);
+      return null;
+    } catch (err) {
+      return (err as ConfigPatchError).code;
+    }
+  };
+
+  it('a string outside its options is invalid; one inside is kept', () => {
+    expect(validateConfigValue('k', { type: 'string', options: ['eu', 'us'] }, 'us')).toBe('us');
+    expect(refused({ type: 'string', options: ['eu', 'us'] }, 'asia')).toBe('invalid_value');
+  });
+
+  it('multiple: an array of strings, each checked alone; anything else is invalid', () => {
+    expect(validateConfigValue('k', { type: 'string', multiple: true, format: 'directory' }, ['/a', 'C:\\b'])).toEqual(['/a', 'C:\\b']);
+    expect(refused({ type: 'string', multiple: true }, 'a')).toBe('invalid_value');
+    expect(refused({ type: 'string', multiple: true }, ['a', 1])).toBe('invalid_value');
+    expect(refused({ type: 'string', multiple: true, format: 'file' }, ['/a', 'rel/b'])).toBe('invalid_value');
+  });
+
+  it('format: an absolute POSIX or Windows path, checked lexically', () => {
+    for (const ok of ['/srv/data', 'C:\\x', 'c:/x', '\\\\host\\share']) expect(refused({ type: 'string', format: 'directory' }, ok)).toBeNull();
+    for (const bad of ['relative', './x', 'C:x', '~/x', '']) expect(refused({ type: 'string', format: 'directory' }, bad)).toBe('invalid_value');
   });
 });

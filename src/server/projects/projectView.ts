@@ -10,6 +10,7 @@
  *   - `project.members` → OTHER members' emails
  *   - `project.roles`   → OTHER roles' `grantedFeatures` + `packageTrust` +
  *                         `packageAccessFeature` + `appliedPackageGrants` + `packageGrantFeatures`
+ *                         + `packageCallApprovals`
  *   - `project.limits`  → OTHER members' `limits.spend.byUser` rows
  *
  * Two floors that are NOT feature-keyed:
@@ -105,6 +106,7 @@ export function toProjectView(project: ProjectRecord, caller: ProjectViewCaller)
     delete view.packageAccessFeature;
     delete view.appliedPackageGrants;
     delete view.packageGrantFeatures;
+    delete view.packageCallApprovals;
   }
   return view;
 }

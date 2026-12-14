@@ -15,7 +15,7 @@
 
 import { NextRequest } from 'next/server';
 import type { PackageDefinition } from '@neuralis/package-system/contracts';
-import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -35,6 +35,9 @@ const mocks = vi.hoisted(() => ({
   /** Descriptor bookkeeping — the fd-leak guard. */
   opened: [] as unknown[],
   closed: [] as unknown[],
+  /** Hosted names, and the runners' level per caller (`hosted.definitionFor`). */
+  hosted: new Set<string>(),
+  definitionFor: vi.fn<(id: string, caller: { projectId: string; userId?: string; agentId?: string }) => unknown>(() => undefined),
 }));
 
 // `open` is wrapped, NOT replaced: the real descriptor is handed back so
@@ -88,6 +91,12 @@ vi.mock('../PackageRuntimeManager', () => ({
 
 vi.mock('../../host/bootstrap', () => ({
   BUILTIN_PACKAGE_IDS: new Set(['@neuralis/agent-core']),
+  peekRuntime: () => ({ hosted: { definitionFor: mocks.definitionFor } }),
+}));
+
+vi.mock('../../host/builtinSlots', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../host/builtinSlots')>()),
+  isHostedName: (id: string) => mocks.hosted.has(id),
 }));
 
 vi.mock('../../store/ProjectStore', () => ({
@@ -591,6 +600,49 @@ describe('handlePackageAppPubGet — the caller-free generation recheck', () => 
     const record = authority.mint(makeInit());
     mocks.getStatus.mockReturnValue({ status: 'partial' });
     expect((await get(record, 'surface/assets/app.css')).status).toBe(200);
+  });
+});
+
+describe('handlePackageAppPubGet — a hosted name, judged at the RECORD caller\'s level', () => {
+  const level = (definition: PackageDefinition) => ({ definition, rows: {}, root: packageRoot, scopeKey: 'project:proj-1' });
+  beforeEach(() => { mocks.hosted.add(PACKAGE_ID); });
+  afterEach(() => { mocks.hosted.clear(); mocks.definitionFor.mockImplementation(() => undefined); });
+
+  it('the caller\'s level removed → 404 and the scope revoked (whether another level or none reaches them now)', async () => {
+    for (const after of ['adopted', 'none'] as const) {
+      const own = makeDefinition();
+      mocks.definitionFor.mockImplementation(() => level(own));
+      const record = authority.mint({ ...makeInit(), generation: getDefinitionGeneration(own) });
+      expect((await get(record, 'surface/assets/app.css')).status).toBe(200);
+      mocks.definitionFor.mockImplementation(() => (after === 'adopted' ? level(definition) : undefined));
+      expect((await get(record, 'surface/assets/app.css')).status).toBe(404);
+      expect(authority.get(record.handle)).toBeNull();
+    }
+  });
+
+  it('no level reaches the stored caller → 404 and the scope revoked, even when the registry\'s level is byte-for-byte the one minted', async () => {
+    mocks.definitionFor.mockImplementation(() => level(definition));
+    const record = authority.mint(makeInit());
+    expect((await get(record, 'surface/assets/app.css')).status).toBe(200);
+    mocks.definitionFor.mockImplementation(() => undefined);
+    expect((await get(record, 'surface/assets/app.css')).status).toBe(404);
+    expect(authority.get(record.handle)).toBeNull();
+  });
+
+  it('another project\'s install re-adopting the name keeps the caller\'s scope: its own level is the same object', async () => {
+    mocks.definitionFor.mockImplementation(() => level(definition));
+    const record = authority.mint(makeInit());
+    mocks.listPackages.mockReturnValue([makeDefinition()]);
+    expect((await get(record, 'surface/assets/app.css')).status).toBe(200);
+    expect(authority.get(record.handle)).not.toBeNull();
+  });
+
+  it('the level is resolved from the record\'s STORED verified agent', async () => {
+    const agentLevel = makeDefinition();
+    mocks.definitionFor.mockImplementation((_id, caller) => level(caller.agentId === 'scribe' ? agentLevel : definition));
+    const record = authority.mint({ ...makeInit({ agentId: 'scribe' }), generation: getDefinitionGeneration(agentLevel) });
+    expect((await get(record, 'surface/assets/app.css')).status).toBe(200);
+    expect(mocks.definitionFor).toHaveBeenCalledWith(PACKAGE_ID, { projectId: 'proj-1', userId: 'user-1', agentId: 'scribe' });
   });
 });
 

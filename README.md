@@ -14,7 +14,7 @@ Install on Linux or WSL2 with Docker (every other install and what it needs: [Re
 curl -fsSL https://neuralisapp.com/install.sh | sh
 ```
 
-Then connect a model in Admin → Credentials: your ChatGPT subscription (Connect with ChatGPT, for Codex models), a provider API key, or a local model server such as Ollama.
+Then connect a model from the model picker's Connect button or in Admin → Credentials: your ChatGPT subscription (Connect with ChatGPT, for Codex models), a provider API key, or a local model server such as Ollama.
 
 ## What you get
 
@@ -25,9 +25,9 @@ Then connect a model in Admin → Credentials: your ChatGPT subscription (Connec
 - **One filesystem over your sources.** Each project gets one URI-addressed filesystem over all its sources. Indexing and keyword search need no embedding model. ([Brain core](https://docs.neuralisapp.com/brain-core))
 - **A virtual desktop.** Every user can have a persistent Linux desktop in its own container, streamed into the workspace; agents drive a real Chromium, the whole desktop and a shell in it. ([Machine core](https://docs.neuralisapp.com/machine-core))
 - **The models you choose.** Anthropic, OpenAI, Google Gemini, xAI Grok, DeepSeek, Moonshot Kimi, Alibaba Qwen and MiniMax through one provider layer, and any Ollama-native or OpenAI-compatible server as a custom endpoint. ([Providers and models](https://docs.neuralisapp.com/agent-core/providers-and-models))
-- **MCP in both directions.** The host is itself an MCP server for Claude Desktop, Cursor, VS Code, ChatGPT or any MCP client, and agents connect out to MCP servers with OAuth in the member's own scope. ([MCP access](https://docs.neuralisapp.com/enterprise/mcp-access))
+- **MCP in both directions.** The host is itself an MCP server for Claude Desktop, Cursor, VS Code, ChatGPT or any MCP client, and agents connect out to MCP servers set up for one agent, one member or a whole project, with the member's own account or, for an agent or a project, a shared one (a project-wide server or a shared account needs `mcp.manage`). ([MCP access](https://docs.neuralisapp.com/enterprise/mcp-access))
 - **Your own computers.** A member's laptop, or the server itself, pairs with a host as a device and lends it folders as sources, a shell and terminals. ([Devices](https://docs.neuralisapp.com/getting-started/devices))
-- **One package protocol.** Every capability is a package on one contract, and the built-in apps use the same contract an outside developer does. Skills in the agentskills.io `SKILL.md` layout load unchanged. ([Package system](https://docs.neuralisapp.com/package-system))
+- **One package protocol.** Every capability is a package on one contract, and the built-in apps use the same contract an outside developer does. Skills in the agentskills.io `SKILL.md` layout load without edits. ([Package system](https://docs.neuralisapp.com/package-system))
 
 ## Requirements
 
@@ -38,7 +38,7 @@ Then connect a model in Admin → Credentials: your ChatGPT subscription (Connec
 | Docker image | Linux, Windows with WSL2 | Docker Engine with Compose v2 ([install guide](https://docs.docker.com/engine/install/)): `docker compose version` answers and your user reaches the daemon without sudo (`docker info`). Nothing else — setup runs from the image. The installer also writes the `neuralis` command: `~/.local/bin/neuralis`, or `@neuralis/cli` through npm where Node.js 22.22 or newer can install it globally. |
 | npm (`npm create neuralis`) | Linux, Windows with WSL2 | The same Docker, plus Node.js 26 or newer and, on Linux, python3, make and a C++ compiler for the terminal's native module (Debian/Ubuntu: `sudo apt install build-essential python3`). |
 | Native, from a clone (no Docker) | Linux, macOS | git, Node.js 26 or newer and, on Linux, python3, make and a C++ compiler; on macOS the terminal's native module ships prebuilt. Vector store: setup downloads and starts Qdrant on Linux, connects to a Qdrant you run, or runs in-memory only. |
-| Desktop app | Windows 11 x64, Linux x64 | Nothing else: the app carries Node.js, the host and its vector store ([desktop app](https://docs.neuralisapp.com/getting-started/desktop-app)). Installers for Windows 11 x64 (unsigned: SmartScreen asks first), Linux x64 and arm64 (AppImage, deb) and macOS (a preview, untested: an unsigned Intel build). Docker is optional: for the virtual desktop, or to keep the vectors in Docker. Neuralis' own skills run on Node; a bash-script skill (an imported agentskills.io bundle) still needs Git for Windows on a Windows device. |
+| Desktop app | Windows 11 x64, Linux x64 | Nothing else: the app carries Node.js, the host and its vector store ([desktop app](https://docs.neuralisapp.com/getting-started/desktop-app)). Installers for Windows 11 x64, Linux x64 and arm64 (AppImage, deb) and macOS (a preview, untested: an unsigned Intel build). The Windows installer is signed by Eszes LLC, and every program it installs is signed — Neuralis's own by Eszes LLC, the bundled Node.js and Microsoft components by their publishers. SmartScreen may still ask on the first downloads. Docker is optional: for the virtual desktop, or to keep the vectors in Docker. Neuralis' own skills run on Node; a bash-script skill (an imported agentskills.io bundle) still needs Git for Windows on a Windows device. |
 
 Ubuntu's own `nodejs` package is older than 26: install 26 from NodeSource or with `sudo snap install node --classic --channel=26`. Natively on Windows the desktop app runs; its shell sandbox is still pending verification there, so until it proves itself on a machine that computer runs only its owner's own commands, started without the sandbox on a pairing the owner approved there. The release checks of the published version pass on Linux (Docker and native) and, for the native host from a clone, on macOS (Apple silicon and Intel).
 
@@ -59,7 +59,7 @@ docker run -it --rm --user "$(id -u):$(id -g)" \
 docker compose up -d
 ```
 
-Setup asks for the owner account (the password twice) and the address users reach Neuralis on. It writes the session secret, the data folders, the first owner account and a `docker-compose.yml` into that folder, and records the exact release it ran from in `.env` (`NEURALIS_IMAGE_TAG`), so the stack never runs a moving tag. Neuralis then answers on http://localhost:3100 with Qdrant beside it; sign in with the owner account setup created. Provider keys, embedding and local model servers are added in the app afterwards; `setup --advanced` asks every question instead.
+Setup asks for the owner account (the password twice) and the address users reach Neuralis on. It writes the session secret, the data folders, the first owner account and a `docker-compose.yml` (with the app's seccomp profile, `seccomp-private-tmp.json`, beside it) into that folder, and records the exact release it ran from in `.env` (`NEURALIS_IMAGE_TAG`), so the stack never runs a moving tag. Neuralis then answers on http://localhost:3100 with Qdrant beside it; sign in with the owner account setup created. Provider keys, embedding and local model servers are added in the app afterwards; `setup --advanced` asks every question instead.
 
 ### npm project
 
@@ -93,7 +93,7 @@ The host supplies sign-in, project membership, roles, limits, the workspace shel
 - **[Admin](https://docs.neuralisapp.com/admin)** provides project and platform administration: members, roles, credentials, configuration, usage, audit and health.
 - **[Machine core](https://docs.neuralisapp.com/machine-core)** provides a Linux virtual desktop that people can view and authorized agents can drive. Machines require a Docker engine.
 
-A package declares what it contributes: skills, instructions, rules, agents, workflows, tools, routes, connectors and App surfaces. Packages arrive three ways: installed into the host by an administrator, dropped into a project's `_packages/` folder, or discovered as markdown in a synced source with no install step. A package's trust comes from how it arrived, never from its own manifest. What a team already wrote for another AI tool loads as it is: a synced repository's `.claude/`, `.cursor/` or `.github/` folder contributes its markdown; imported hooks and MCP definitions are not loaded. ([Package system](https://docs.neuralisapp.com/package-system) · [Source packages](https://docs.neuralisapp.com/package-system/source-packages))
+A package declares what it contributes: skills, instructions, rules, agents, workflows, tools, routes, connectors and App surfaces. One installer, `neuralis package install`, takes a package from a registry, a folder, an archive, a git repository or a plugin catalogue, for the whole platform, one project, one member or one agent; a folder in a project's `_packages/` and markdown found in an attached host folder need no install at all. A package's trust comes from how it arrived, never from its own manifest: code built into the image or installed platform-wide runs in the host (an install only once approved and the host restarts), code installed for a project, a member or an agent runs in a confined runner (Linux hosts), and no other package runs code in the host process. What a team already wrote for another AI tool loads as it is: a repository's `.claude/`, `.cursor/` or `.github/` folder contributes its markdown, and the MCP servers it defines arrive as offers, off until adopted; imported hooks never run. The host is a package too, of markdown only: its operator skill, `neuralis-operations`, can be activated by anyone holding the `platform.config` feature and stays hidden from everyone else. ([Package system](https://docs.neuralisapp.com/package-system) · [Source packages](https://docs.neuralisapp.com/package-system/source-packages))
 
 ![The Files application with its source tree and Sources controls](https://docs.neuralisapp.com/img/packages/brain-core-files-1.webp)
 
@@ -107,7 +107,7 @@ A package declares what it contributes: skills, instructions, rules, agents, wor
 - **Spend limits.** USD caps are set per project, role, user and agent, on daily, weekly or monthly windows, and checked before every step of a turn. ([Limits](https://docs.neuralisapp.com/enterprise/multi-tenancy#per-project-limits))
 - **Audit.** An append-only audit log records logins, credential use, rule edits and every shell command.
 - **Sign-in.** Email and password; people join by a one-time invite link bound to their email and role. OIDC and SAML single sign-on are not available.
-- **Confined shells.** Confined shells depend on a Linux kernel with Landlock support. A paired device runs anyone else's commands only inside its operating system's sandbox, once that sandbox has proven itself on the machine. ([Devices](https://docs.neuralisapp.com/getting-started/devices))
+- **Confined shells.** Confined shells depend on a Linux kernel with Landlock support. Each member's confined command gets its own temp folder per project as `$TMPDIR`; where the kernel allows a private mount namespace (the generated compose file names a seccomp profile — Docker's default plus three argument-filtered rules — beside it), that folder is the command's `/tmp`, otherwise `/tmp` stays shared. A paired device runs anyone else's commands only inside its operating system's sandbox, once that sandbox has proven itself on the machine. ([Devices](https://docs.neuralisapp.com/getting-started/devices))
 
 Review the [security model](https://docs.neuralisapp.com/enterprise/security) and the [deployment guide](https://docs.neuralisapp.com/enterprise/deployment) before choosing a topology. To report a vulnerability, see the [security policy](https://github.com/neuralisapp/neuralis/blob/main/SECURITY.md).
 
@@ -124,11 +124,11 @@ Review the [security model](https://docs.neuralisapp.com/enterprise/security) an
 
 ## Maturity
 
-As of 2026-11-02. Scores measure development against documented promises and plans; labels also reflect recorded live use, CI and availability. See the [maturity method](https://docs.neuralisapp.com/getting-started/maturity).
+As of 2026-12-13. Scores measure development against documented promises and plans; labels also reflect recorded live use, CI and availability. See the [maturity method](https://docs.neuralisapp.com/getting-started/maturity).
 
 | Subject | Level | Score | Main limitation |
 |---|---|---|---|
-| Package system | stable | 85 | Source packages are markdown only; code from a synced source runs only when an owner flags that source as a package source, and then in the WebAssembly sandbox. |
+| Package system | stable | 85 | A project or source package contributes no tools, routes or lifecycle code; those need an installed package. |
 | Agent core | beta | 80 | Confined shells need a Linux host kernel with Landlock support; without it, lower-trust shells are refused rather than run unconfined. |
 | Brain core | stable | 90 | Git remote operations use HTTPS only; SSH remotes are not supported. |
 | Admin | stable | 85 | Admin adds no agent tools or slash commands; agents reach administration through its skills and the routes they wrap. |
@@ -147,8 +147,8 @@ As of 2026-11-02. Scores measure development against documented promises and pla
 | MCP | stable | 90 | Keep the MCP port private unless remote MCP clients are intended. |
 | Workflows and scheduling | beta | 75 | Workflows run in a single process; a second replica would run every schedule twice. |
 | Messaging channels | preview | 55 | Telegram and WhatsApp are the only messaging platforms. |
-| Ecosystem import | stable | 85 | Imported content is markdown only: hooks and MCP server definitions in a foreign layout are not loaded. |
-| Marketplace | preview | 70 | The marketplace is not publicly hosted; it runs as a local deployment only. |
+| Ecosystem import | stable | 85 | Imported content is markdown only: a foreign hook is counted but never runs, and a plugin's MCP servers arrive as offers, off until adopted, never started on their own. |
+| Marketplace | preview | 65 | The marketplace is not publicly hosted; it runs as a local deployment only. |
 
 ## Community
 

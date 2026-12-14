@@ -121,6 +121,15 @@ describe('GET /api/oauth/callback', () => {
     for (const needle of FORBIDDEN_IN_PAGE) expect(body, needle).not.toContain(needle);
   });
 
+  it('forwards the RFC 9207 iss byte-exact — an empty one too — and none when the query has none', async () => {
+    await callRaw('code=c&state=mcp_client_abc&iss=https%3A%2F%2Fas.example%2Frealm%2F');
+    expect(mocks.completeOAuthCallback).toHaveBeenLastCalledWith(expect.objectContaining({ iss: 'https://as.example/realm/' }));
+    await callRaw('code=c&state=mcp_client_abc&iss=');
+    expect(mocks.completeOAuthCallback).toHaveBeenLastCalledWith(expect.objectContaining({ iss: '' }));
+    await callRaw('code=c&state=mcp_client_abc');
+    expect(mocks.completeOAuthCallback.mock.lastCall?.[0]).not.toHaveProperty('iss');
+  });
+
   it('routes a git_connect_ state to the SAME member — one arm, not two', async () => {
     mocks.completeOAuthCallback.mockResolvedValueOnce({
       family: 'git',

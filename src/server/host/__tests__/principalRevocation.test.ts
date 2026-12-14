@@ -186,3 +186,25 @@ describe('startPrincipalRevocation — end to end through the real UserStore', (
     expect(fanned).toEqual([{ userId: 'u-mem', projectId: 'p-e2e', reason: 'membership_removed' }]);
   });
 });
+
+describe('revokePrincipal — a removed member\'s own MCP accounts of that project', () => {
+  it('membership_removed drops ONLY that user\'s own accounts of that project; an archive and a disable keep them', async () => {
+    const { getCredentialStore } = await import('../../store/credentialStoreInstance');
+    const store = getCredentialStore();
+    await store.writeUser('u-mcp', 'mcp.docs.own.p1.u.accessToken', 'a');
+    await store.writeUser('u-mcp', 'mcp.docs.own.p1.a.agent-1.header.X_KEY', 'h');
+    await store.writeUser('u-mcp', 'mcp.docs.own.p2.u.accessToken', 'other-project');
+    await store.writeUser('u-mcp', 'llm.openai', 'own-key');
+    await store.writeUser('u-other', 'mcp.docs.own.p1.u.accessToken', 'other-user');
+    const fanOut = vi.fn(async () => undefined);
+
+    for (const reason of ['project_archived', 'disabled'] as const) {
+      await revocation.revokePrincipal({ userId: 'u-mcp', projectId: 'p1', reason }, fanOut);
+    }
+    expect(store.listUser('u-mcp')).toHaveLength(4);
+
+    await revocation.revokePrincipal({ userId: 'u-mcp', projectId: 'p1', reason: 'membership_removed' }, fanOut);
+    expect(store.listUser('u-mcp').sort()).toEqual(['llm.openai', 'mcp.docs.own.p2.u.accessToken']);
+    expect(store.listUser('u-other')).toEqual(['mcp.docs.own.p1.u.accessToken']);
+  });
+});

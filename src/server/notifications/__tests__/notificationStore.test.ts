@@ -207,6 +207,22 @@ describe('a counts frame only when the numbers move', () => {
     off();
   });
 
+  it('`open`: a NEW row with a nav sends its id (never its nav); a merge into its twin opens nothing; no nav, no open', async () => {
+    const heard = vi.fn();
+    const off = store.onNotificationCounts('u1', heard);
+    const nav = { widgetType: 'admin', initialState: { initialTab: 'packages' } };
+    await store.deliverNotification('p1', 'u1', input('req-1', { nav, open: true }));
+    const [row] = await store.listNotifications('p1', 'u1', { limit: 10 });
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect(heard.mock.calls[0]![0]).toEqual({ projectId: 'p1', userId: 'u1', unread: expect.any(Object), open: { id: row!.id } });
+    expect(JSON.stringify(heard.mock.calls[0]![0])).not.toContain('initialTab');
+    await store.deliverNotification('p1', 'u1', input('req-1', { nav, open: true }));
+    expect(heard).toHaveBeenCalledTimes(1);
+    await store.deliverNotification('p1', 'u1', input('req-2', { open: true }));
+    expect(heard.mock.calls[1]![0]).not.toHaveProperty('open');
+    off();
+  });
+
   it('once the twin is read, the same event is a new unread row — and a frame', async () => {
     const heard = vi.fn();
     const off = store.onNotificationCounts('u1', heard);

@@ -42,8 +42,9 @@ paths (`.next/`, `public/`, `required-server-files.json`) resolve under
 `_runtime/node_modules/` (absent) → `/neuralis/node_modules/` ✓ — finds every
 deployed package. `_runtime/build/` holds the image build's report: `validate.json`
 (the builtins the build refused — the boot reads it), `ui-compat.json` and, when
-local packages were built, the lock they resolved to (both read by
-`neuralis rebuild` only).
+the image burns recorded packages, `burned.json` — what went in, by name, version, integrity
+and content hash (both read by `neuralis rebuild` only; the second moves those rows of the
+install record to `image`).
 
 `node_modules/` deliberately lives at `/neuralis/node_modules/` (NOT inside
 `_runtime/`) so skills/tooling that reference
@@ -53,40 +54,37 @@ protected by **separate** anonymous volumes when the `--neuralis` overlay
 is active — both survive the host-folder bind mount.
 
 There is no `packages/` directory at runtime: every builtin — the platform's
-own, a local folder or tarball, a registry package of any scope — is a real
-directory under `node_modules/<name>/`, the same shape a registry install
-produces.
+own and a burned package of any scope — is a real directory under
+`node_modules/<name>/` (a burned one linked there from `_operator/`), the same shape a
+registry install produces.
 
 
 ## The stages
 
 ```
-local-sources ──► builder ─────────────────────────────────────► app-builder ──► runner
-place each        install (lock) → build every package in       next build on    copy the
-registered        dependency order → pnpm deploy --prod →       the deploy tree  deploy tree
-folder/tarball    judge the tree (bindings, overrides, UI,                       + the build
-                  admission, conflicts)                                          report
+builder ─────────────────────────────────────► app-builder ──► runner ──────────► burned
+install (frozen lock) → build every package    next build on    copy the deploy    the install
+in dependency order → pnpm deploy --prod →     the deploy tree  tree + the build   record's pinned
+judge the tree (bindings, overrides, UI,                        report             packages (only
+admission, conflicts)                                                              when it burns any)
 ```
 
-**One workspace for every package.** The platform's own packages, a folder registered
-with `--path`, a tarball registered with `--tarball` and a registry version all go through
-the same pnpm install and the same `pnpm deploy`, and land in the runner as real
-directories at `node_modules/<name>` — any scope or none. `neuralis rebuild`
-regenerates the compose first, which hands each registered folder or tarball to the build
-as a named context (at most eight). A folder becomes a workspace member and is built like
-a platform package (its `build`, then its UI module when it declares one); a tarball is
-installed as packed. A folder that cannot build on its own — no `build` script, a
-`link:`/`file:` spec that leaves it — fails the build with that package named.
+**One workspace for the platform's packages.** The platform's own packages go through ONE
+pnpm install, frozen on the tracked `pnpm-lock.yaml`, and the same `pnpm deploy`, and land in
+the runner as real directories at `node_modules/<name>`. A dependency the tracked lock does not
+carry fails the build: add it on the host with `pnpm install` and commit the lock. A `file:` or
+`link:` line in the host manifest is refused before Docker runs (`own-packages.md`).
 
-**The lock is the authority.** With no local package the install is frozen on the tracked
-`pnpm-lock.yaml`. A local package's own dependencies resolve inside the build — from the
-lock a previous green build kept (when it was made for the same tracked lock, the same
-local packages and the same tarball bytes), else fresh — and every tracked entry must
-survive unchanged, or the build fails naming it. A dependency the tracked lock does not
-carry fails too: add it on the host with `pnpm install` and commit the lock.
+**The burn is the last stage, and the same layer on every channel.** `neuralis rebuild`
+regenerates the compose first, which hands the build the install record's pinned code rows
+(`burn.json`, the running host's npm lock and the packed copies, as named contexts) and selects
+the `burned` stage; with nothing to burn the image ends at `runner`. An npm install folder's
+derived image runs the same lines over the release image. The layer installs into
+`/neuralis/_operator` with npm's nested layout and links each package into `node_modules`
+(`own-packages.md` has the floors).
 
 **A private registry** comes from the `.env` `NEURALIS_BUILD_NPMRC` file (scope lines only),
-mounted as a build secret for the two network steps — never a layer. A scope the build needs
+mounted as a build secret for the steps that reach a registry (the two workspace installs and the burn) — never a layer. A scope the build needs
 that is known private (the host's private-scope record, a lock or a manifest) and that the
 file does not route stops the build before anything is fetched. The privately routed
 scopes skip the one-day minimum release age; every public package keeps it.
@@ -129,8 +127,8 @@ Three checks fail the build rather than letting a broken image ship:
 
 ## Rebuild triggers, restated
 
-Package source, host source, dependencies and a registered or removed package all need a
-rebuild — the runtime serves a compiled build and reads installed packages. A package UI's classes ride its own source:
+Package source, host source and dependencies all need a rebuild, and so does a package
+installed while the host runs before it is part of the image — the runtime serves a compiled build and reads installed packages. A package UI's classes ride its own source:
 the host compiles one package stylesheet from the installed packages' `app/` trees when
 it loads them. Configuration and credentials under the data directory are read live and
 need nothing.

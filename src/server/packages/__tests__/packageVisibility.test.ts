@@ -26,10 +26,25 @@ const mocks = vi.hoisted(() => ({
   getPackageManifestId: vi.fn<() => string | undefined>(() => undefined),
   getStatus: vi.fn<() => unknown>(() => undefined),
   getProjectById: vi.fn<() => Promise<unknown>>(async () => ({ id: 'proj-1' })),
+  /** The install-row answer per caller; default: no row (`exempt`). */
+  codeReach: vi.fn<(id: string, caller: { projectId: string; userId?: string }) => 'exempt' | 'reaches' | 'hidden'>(() => 'exempt'),
+  installed: new Set<string>(),
+  hosted: new Set<string>(),
+  rowForEveryone: false,
+  /** The runners' answer per hosted name and caller (`hosted.definitionFor`); default: no runtime level. */
+  definitionFor: vi.fn<(id: string, caller: { projectId: string; userId?: string; agentId?: string }) => unknown>(() => undefined),
+}));
+
+vi.mock('../../host/builtinSlots', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../host/builtinSlots')>()),
+  codeReachOf: (id: string, caller: { projectId: string; userId?: string }) => mocks.codeReach(id, caller),
+  RUNTIME_INSTALL_DISCOVERY: { get installed() { return mocks.installed; }, rows: [] },
+  runtimeRowOf: () => (mocks.rowForEveryone ? { name: '@neuralis/agent-core' } : undefined),
+  isHostedName: (id: string) => mocks.hosted.has(id),
 }));
 
 vi.mock('../runtime', () => ({
-  getCommunityPackageRegistry: () => ({ listPackages: mocks.listPackages }),
+  getCommunityPackageRegistry: () => ({ listPackages: mocks.listPackages, getPackage: (id: string) => (mocks.listPackages() as Array<{ id: string }>).find((pkg) => pkg.id === id) }),
   getCommunityPackageRuntime: vi.fn(),
 }));
 
@@ -45,6 +60,7 @@ vi.mock('../PackageRuntimeManager', () => ({
 
 vi.mock('../../host/bootstrap', () => ({
   BUILTIN_PACKAGE_IDS: new Set(['@neuralis/agent-core']),
+  peekRuntime: () => ({ hosted: { definitionFor: mocks.definitionFor } }),
 }));
 
 vi.mock('../../store/ProjectStore', () => ({
@@ -205,7 +221,7 @@ describe('resolveVisiblePackageSurface', () => {
     // Enumerated rather than spot-checked: the gate is `status === 'error'`,
     // and a future reason must inherit that answer rather than acquire a new
     // one by accident.
-    for (const reason of ['build-missing', 'runtime-unavailable', 'untrusted-node', 'untrusted-mcp']) {
+    for (const reason of ['runtime-unavailable', 'untrusted-node', 'untrusted-mcp', 'device-offline']) {
       mocks.getStatus.mockReturnValue({ status: 'partial', reason });
       const result = await resolveVisiblePackageSurface(
         makeSession(), 'example-package', 'widget', 'example_workspace',
@@ -380,15 +396,18 @@ describe('resolveVisiblePackageSurface', () => {
       surfaceId: 'w',
       renderer: 'iframe',
       url: './app/surfaces/widget/w/index.html',
-      bridgeEnabled: false,
       trust: 'untrusted' as const,
       assetMode: 'self-contained' as const,
+      appCalls: [] as { package: string; methods: string[]; path: string }[],
     };
     const a = computeSurfaceFingerprint(base);
     expect(computeSurfaceFingerprint({ ...base })).toBe(a);
     expect(computeSurfaceFingerprint({ ...base, url: './app/surfaces/widget/w/other.html' })).not.toBe(a);
     expect(computeSurfaceFingerprint({ ...base, trust: 'trusted' as const })).not.toBe(a);
-    expect(computeSurfaceFingerprint({ ...base, bridgeEnabled: true })).not.toBe(a);
+    // A grown `app.calls[]` changes what the live frame may call: it revokes.
+    expect(
+      computeSurfaceFingerprint({ ...base, appCalls: [{ package: 'other', methods: ['GET'], path: 'items' }] }),
+    ).not.toBe(a);
     // The mode flip is the case that matters most: without it in the digest a
     // `bundle` → `self-contained` edit would leave every live scope un-revoked,
     // and its frame would keep running with a `<base>` no longer authorized.
@@ -467,6 +486,26 @@ describe('resolveVisiblePackageSurface', () => {
     mocks.getProjectPackageIds.mockReturnValue(new Set(['example-package']));
     expect(isPackageDefinitionVisible(def, scope, undefined)).toBe(true);
     expect(isPackageDefinitionVisible(def, scope, ['other'])).toBe(false);
+  });
+
+  it('a host code package installed for one project: seen there by the member its row names, never in another project nor project-less', () => {
+    const def = makePackage({ id: '@neuralis/agent-core' }) as never;
+    const at = (projectId?: string) => ({ host: 'neuralis-workspace' as const, ...(projectId ? { projectId } : {}), userId: 'user-1', readHidden: READ_ALL });
+    mocks.installed = new Set(['@neuralis/agent-core']);
+    mocks.codeReach.mockImplementation((_id, caller) => (caller.projectId === 'proj-1' && caller.userId === 'user-1' ? 'reaches' : 'hidden'));
+    try {
+      expect(isPackageDefinitionVisible(def, at('proj-1'))).toBe(true);
+      expect(isPackageDefinitionVisible(def, at('proj-2'))).toBe(false);
+      expect(isPackageDefinitionVisible(def, { ...at('proj-1'), userId: 'user-2' })).toBe(false);
+      expect(isPackageDefinitionVisible(def, at())).toBe(false);
+      // Paired: a row for every project passes project-less too.
+      mocks.rowForEveryone = true;
+      expect(isPackageDefinitionVisible(def, at())).toBe(true);
+    } finally {
+      mocks.installed = new Set();
+      mocks.rowForEveryone = false;
+      mocks.codeReach.mockImplementation(() => 'exempt');
+    }
   });
 });
 
@@ -589,5 +628,84 @@ describe('resolveVisiblePackageDockImage — the dock picture rides the ONE dock
     expect(isDockEntryGranted({ action: { type: 'action' as const, id: 'x' } }, [], () => gated)).toBe(true);
     // No caller scope (legacy unscoped call) passes, as everywhere else.
     expect(isDockEntryGranted(dock, undefined, () => gated)).toBe(true);
+  });
+});
+
+describe('a hosted name (a code package of a project, user or agent) on the shared ladder', () => {
+  it('passes where its rows reach the caller, never in another project or a project-less view; an unhosted name with no project row never passes', async () => {
+    const { passesProjectAndOwnerScope } = await import('../packageVisibility');
+    const def = { id: 'harlow-tools', name: 'Harlow tools' } as never;
+    mocks.codeReach.mockImplementation((id, caller) => (id === 'harlow-tools' ? (caller.projectId === 'p1' ? 'reaches' : 'hidden') : 'exempt'));
+    mocks.hosted.add('harlow-tools');
+    try {
+      expect(passesProjectAndOwnerScope(def, { host: 'neuralis-workspace', projectId: 'p1', userId: 'u1' } as never)).toBe(true);
+      expect(passesProjectAndOwnerScope(def, { host: 'neuralis-workspace', projectId: 'p2', userId: 'u1' } as never)).toBe(false);
+      expect(passesProjectAndOwnerScope(def, { host: 'neuralis-workspace', userId: 'u1' } as never)).toBe(false);
+      mocks.hosted.delete('harlow-tools');
+      expect(passesProjectAndOwnerScope(def, { host: 'neuralis-workspace', projectId: 'p1', userId: 'u1' } as never)).toBe(false);
+    } finally {
+      mocks.hosted.clear();
+      mocks.codeReach.mockImplementation(() => 'exempt');
+    }
+  });
+});
+
+describe('a hosted name at the caller\'s own level — the surface and its tree', () => {
+  const projectLevel = makePackage({ id: 'harlow-tools', version: '1.0.0', access: { trust: 'confined' } });
+  const otherLevel = makePackage({ id: 'harlow-tools', version: '2.0.0', access: { trust: 'confined' } });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.hosted.add('harlow-tools');
+    mocks.codeReach.mockImplementation(() => 'reaches');
+    mocks.listPackages.mockReturnValue([projectLevel]);
+    mocks.getProjectById.mockResolvedValue({ id: 'proj-1' });
+    mocks.getStatus.mockReturnValue({ status: 'loaded', packageRoot: '/trees/project-level' });
+    // proj-2's caller holds the 2.0 level; proj-1's the registry's (the adopted one).
+    mocks.definitionFor.mockImplementation((_id, caller) => (caller.projectId === 'proj-2'
+      ? { definition: otherLevel, rows: {}, root: '/trees/proj-2-level', scopeKey: 'project:proj-2' }
+      : { definition: projectLevel, rows: {}, root: '/trees/project-level', scopeKey: 'project:proj-1' }));
+  });
+
+  it('the widget\'s definition, generation and root come from the caller\'s level; the adopted level\'s caller keeps the registry\'s', async () => {
+    const { callerPackageRoot } = await import('../packageVisibility');
+    try {
+      const mine = await resolveVisiblePackageSurface(makeSession({ projectId: 'proj-2' }), 'harlow-tools', 'widget', 'example_workspace');
+      expect(mine?.definition).toBe(otherLevel);
+      expect(mine?.generation).toBe(getDefinitionGeneration(otherLevel as never));
+      expect(callerPackageRoot('harlow-tools', { projectId: 'proj-2', userId: 'user-1' })).toBe('/trees/proj-2-level');
+      const adopted = await resolveVisiblePackageSurface(makeSession(), 'harlow-tools', 'widget', 'example_workspace');
+      expect(adopted?.definition).toBe(projectLevel);
+      expect(callerPackageRoot('harlow-tools', { projectId: 'proj-1', userId: 'user-1' })).toBe('/trees/project-level');
+      expect(mine?.generation).not.toBe(adopted?.generation);
+    } finally {
+      mocks.hosted.clear();
+      mocks.codeReach.mockImplementation(() => 'exempt');
+      mocks.definitionFor.mockImplementation(() => undefined);
+    }
+  });
+
+  it('a caller no level reaches gets nothing — no surface, no definition, no tree, hidden from the snapshot — never the registry\'s level', async () => {
+    const { callerPackageRoot, callerDefinitionOf, hostedCallerLevels } = await import('../packageVisibility');
+    try {
+      // proj-3 holds no level (an install or removal in flight, or another tenant's name).
+      mocks.definitionFor.mockImplementation((_id, caller) => (caller.projectId === 'proj-3'
+        ? undefined
+        : { definition: projectLevel, rows: {}, root: '/trees/project-level', scopeKey: 'project:proj-1' }));
+      const caller = { projectId: 'proj-3', userId: 'user-1' };
+      expect(await resolveVisiblePackageSurface(makeSession({ projectId: 'proj-3' }), 'harlow-tools', 'widget', 'example_workspace')).toBeNull();
+      expect(callerDefinitionOf('harlow-tools', caller)).toBeUndefined();
+      expect(callerPackageRoot('harlow-tools', caller)).toBeUndefined();
+      expect([...hostedCallerLevels([projectLevel as never], caller).unreached]).toEqual(['harlow-tools']);
+      // Paired control: the adopted level's own caller keeps all four.
+      const own = { projectId: 'proj-1', userId: 'user-1' };
+      expect(await resolveVisiblePackageSurface(makeSession(), 'harlow-tools', 'widget', 'example_workspace')).not.toBeNull();
+      expect(callerDefinitionOf('harlow-tools', own)).toBe(projectLevel);
+      expect(callerPackageRoot('harlow-tools', own)).toBe('/trees/project-level');
+      expect(hostedCallerLevels([projectLevel as never], own).unreached.size).toBe(0);
+    } finally {
+      mocks.hosted.clear();
+      mocks.codeReach.mockImplementation(() => 'exempt');
+      mocks.definitionFor.mockImplementation(() => undefined);
+    }
   });
 });

@@ -67,6 +67,7 @@ function fixture(root: string): { app: string; deploy: string; report: string } 
   put(join(app, 'scripts', 'checkpoint.mts'), '// checkpoint\n');
   for (const f of ['detect', 'envFile', 'ownerCheck']) put(join(app, 'scripts', 'setup', `${f}.mts`), `// ${f}\n`);
   put(join(app, 'scripts', 'upgrades', 'a.mts'), '// a\n');
+  put(join(app, 'docker', 'seccomp-private-tmp.json'), '{}\n');
   const deploy = join(root, 'deploy', 'node_modules');
   put(join(deploy, 'node-pty', 'package.json'), '{"name":"node-pty","version":"1.1.0","license":"MIT","main":"lib/index.js"}\n');
   put(join(deploy, 'node-pty', 'LICENSE'), 'MIT licence of node-pty\n');
@@ -92,6 +93,7 @@ copydir "$APP/scripts/cli" ./scripts/cli
 cp -a "$APP/scripts/upgrade.mts" "$APP/scripts/checkpoint.mts" ./scripts/
 mkdir -p ./scripts/setup && cp -a "$APP/scripts/setup/detect.mts" "$APP/scripts/setup/envFile.mts" "$APP/scripts/setup/ownerCheck.mts" ./scripts/setup/
 copydir "$APP/scripts/upgrades" ./scripts/upgrades
+mkdir -p ./docker && cp -a "$APP/docker/seccomp-private-tmp.json" ./docker/
 node "$BUNDLE_UP" "$APP" "$OUT" >/dev/null
 mkdir -p ./_runtime && mv ./server.js ./_runtime/server.js && mv ./.next ./_runtime/.next && cp ./package.json ./_runtime/package.json
 rm -rf ./node_modules
@@ -219,6 +221,7 @@ describe('standalone-runtime — the one runnable-tree layout', () => {
     expect(UNTRACED_HOST_PATHS).toEqual([
       'skills', 'bin', 'scripts/cli', 'scripts/upgrade.mts', 'scripts/checkpoint.mts',
       'scripts/setup/detect.mts', 'scripts/setup/envFile.mts', 'scripts/setup/ownerCheck.mts', 'scripts/upgrades',
+      'docker/seccomp-private-tmp.json',
     ]);
   });
 

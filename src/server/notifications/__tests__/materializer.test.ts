@@ -41,7 +41,11 @@ vi.mock('../../store/ProjectStore', () => ({ listAllProjects: vi.fn(async () => 
 vi.mock('../../auth/memberSession', () => ({ resolveMember: mocks.resolveMember }));
 vi.mock('../../auth/session', () => ({ getSessionUser: vi.fn() }));
 vi.mock('../../packages/runtime', () => ({ getCommunityPackageRegistry: () => ({ getPackage: mocks.getPackage }) }));
-vi.mock('../../packages/packageVisibility', () => ({ isPackageDefinitionVisible: mocks.isPackageDefinitionVisible }));
+vi.mock('../../packages/packageVisibility', () => ({
+  isPackageDefinitionVisible: mocks.isPackageDefinitionVisible,
+  // No hosted name here: the caller's definition is the registry's.
+  callerDefinitionOf: (id: string) => mocks.getPackage(id),
+}));
 
 const { materializeEvent, mayReadEvent, notificationNav, notificationTitle } = await import('../materializer');
 const { writeNotificationPrefs } = await import('../notificationPrefs');
@@ -130,6 +134,26 @@ describe('recipients and gates', () => {
     expect(row).toMatchObject({ type: 'agent-core.workflow.run.failed', packageId: PACKAGE, dock: DOCK, tone: 'error', subjectId: 'wf-1' });
     expect(row!.title).toBe('Daily report — Workflow run failed');
     expect(JSON.stringify(row)).not.toMatch(/leaked|timeout|\/data\//);
+  });
+
+  it('a package runner\'s event keeps its publishing level on the row (for the read-time check); a native one carries none', async () => {
+    await materializeEvent(events, event({ publisher: 'user:p1:alice' }));
+    await materializeEvent(events, event({ subjectId: 'wf-2' }));
+    const rows = await lines('p1', 'alice');
+    expect(rows.map((r) => r.publisher)).toEqual(['user:p1:alice', undefined]);
+  });
+
+  it('`notify.open`: an in-process publish of a row with a nav asks to open it; a confined publish, or a row with no nav, never does', async () => {
+    decl = declaration({ notify: { default: 'on', tone: 'warning', open: 'on-arrival' } });
+    const heard = vi.fn();
+    const { onNotificationCounts } = await import('../notificationStore');
+    const off = onNotificationCounts('alice', heard);
+    const nav = { widgetType: 'calendar', initialState: { view: 'day' } };
+    await materializeEvent(events, event({ subjectId: 'wf-open', data: { title: 'Daily report', nav } }));
+    await materializeEvent(events, event({ subjectId: 'wf-confined', publisher: 'user:p1:alice', data: { title: 'Daily report', nav } }));
+    await materializeEvent(events, event({ subjectId: 'wf-no-nav' }));
+    expect(heard.mock.calls.map(([frame]) => 'open' in frame)).toEqual([true, false, false]);
+    off();
   });
 
   it('two tenants: an addressed user who is not a member of THIS project gets nothing, anywhere', async () => {

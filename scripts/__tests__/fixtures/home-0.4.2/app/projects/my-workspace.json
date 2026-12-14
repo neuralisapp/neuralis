@@ -1,0 +1,176 @@
+{
+  "id": "my-workspace",
+  "name": "My Workspace",
+  "ownerId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+  "members": {
+    "60b33cb1-8c45-4508-97a3-6ab2a1933db9": {
+      "userId": "60b33cb1-8c45-4508-97a3-6ab2a1933db9",
+      "name": "owner-u01",
+      "email": "owner-u01@test.com",
+      "role": "owner",
+      "position": "Owner",
+      "tier": 1,
+      "addedAt": "2026-12-09T19:29:45.839Z"
+    },
+    "ce015dd0-deee-4c20-b4e3-3c60283522a0": {
+      "userId": "ce015dd0-deee-4c20-b4e3-3c60283522a0",
+      "name": "member-u01",
+      "email": "member-u01@test.com",
+      "role": "member",
+      "position": "",
+      "tier": 20,
+      "addedAt": "2026-12-09T19:37:44.503Z"
+    }
+  },
+  "roles": {
+    "owner": {
+      "agents": "*",
+      "canInvite": true,
+      "canManageRoles": true,
+      "grantedFeatures": [
+        "*"
+      ],
+      "priority": 1
+    },
+    "admin": {
+      "agents": "*",
+      "canInvite": true,
+      "canManageRoles": true,
+      "grantedFeatures": [
+        "channels.connect",
+        "channels.manage",
+        "core.agents",
+        "core.connectors",
+        "core.execute",
+        "core.observe",
+        "core.web",
+        "credentials.self",
+        "device.others",
+        "device.own",
+        "files.read",
+        "files.readOthers",
+        "files.write",
+        "files.writeOthers",
+        "git.connect",
+        "machine.control",
+        "machine.read",
+        "mcp.apps",
+        "mcp.connect",
+        "mcp.sidecar",
+        "packages.manage",
+        "packages.registry",
+        "project.audit",
+        "project.canvas",
+        "project.credentials",
+        "project.credentials.write",
+        "project.dashboard",
+        "project.limits",
+        "project.members",
+        "project.roles",
+        "project.sources",
+        "server.shell",
+        "server.unconfined",
+        "sources.manage",
+        "sources.policy",
+        "sources.privileged",
+        "terminal.supervise",
+        "workflow.dispatch",
+        "workflow.read",
+        "workflow.write"
+      ],
+      "priority": 2
+    },
+    "manager": {
+      "agents": "*",
+      "canInvite": false,
+      "canManageRoles": false,
+      "grantedFeatures": [
+        "channels.connect",
+        "core.agents",
+        "core.execute",
+        "core.observe",
+        "core.web",
+        "credentials.self",
+        "device.own",
+        "files.read",
+        "files.write",
+        "git.connect",
+        "machine.control",
+        "machine.read",
+        "mcp.connect",
+        "packages.registry",
+        "project.dashboard",
+        "server.shell",
+        "sources.manage",
+        "workflow.dispatch",
+        "workflow.read",
+        "workflow.write"
+      ],
+      "priority": 10
+    },
+    "member": {
+      "agents": "own",
+      "canInvite": false,
+      "canManageRoles": false,
+      "grantedFeatures": [
+        "channels.connect",
+        "core.agents",
+        "core.execute",
+        "core.observe",
+        "core.web",
+        "credentials.self",
+        "device.own",
+        "files.read",
+        "git.connect",
+        "machine.read",
+        "mcp.connect",
+        "packages.registry",
+        "project.dashboard",
+        "server.shell",
+        "workflow.read",
+        "workflow.write"
+      ],
+      "priority": 20
+    },
+    "viewer": {
+      "agents": "view",
+      "canInvite": false,
+      "canManageRoles": false,
+      "grantedFeatures": [
+        "core.agents",
+        "core.observe",
+        "files.read",
+        "project.dashboard",
+        "workflow.read"
+      ],
+      "priority": 30
+    },
+    "package-keeper": {
+      "agents": "*",
+      "canInvite": false,
+      "canManageRoles": false,
+      "grantedFeatures": [
+        "core.agents",
+        "core.observe",
+        "files.read",
+        "packages.manage"
+      ],
+      "priority": 15
+    }
+  },
+  "createdAt": "2026-12-09T19:29:45.839Z",
+  "updatedAt": "2026-12-09T19:37:44.503Z",
+  "roleGrantVersion": 23,
+  "agentOwnership": {},
+  "limits": {
+    "spend": {
+      "projectTotal": null,
+      "byRole": {},
+      "byUser": {},
+      "byAgent": {}
+    }
+  },
+  "packageAccessFeature": {
+    "u01-upload-tool": "packages.manage"
+  }
+}

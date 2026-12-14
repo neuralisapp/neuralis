@@ -58,7 +58,7 @@ const nextConfig: NextConfig = {
     // bundler that honours `module` resolves to nothing. Node's own resolver
     // falls back to `main`, which is why `require`/`import()` at runtime works.
     '@xterm/headless', '@xterm/addon-serialize',
-    '@modelcontextprotocol/sdk', 'esbuild', '@extism/extism',
+    '@modelcontextprotocol/server', '@modelcontextprotocol/node', 'esbuild',
     'dockerode', 'playwright-core',
     // …plus the computed builtin-class list (see above).
     ...neuralisExternalPackages,

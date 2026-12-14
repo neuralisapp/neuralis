@@ -2,6 +2,7 @@
 name: neuralis-operations
 description: "Every host operator command for a Neuralis deployment — setup and compose, rebuild, live package sync, filesystem mounts, installing a package while the host runs or building one into the image, the host-access plane (the server as a paired device), break-glass user recovery, vector reset, the Qdrant upgrade and the backup and restore of the whole install. Use when someone asks how to install, update, restart, mount, extend or diagnose the deployment itself, rather than to work inside it."
 allowed-tools: [execute]
+requiredFeatures: [platform.config]
 ---
 
 # Operating a Neuralis deployment
@@ -46,7 +47,7 @@ container of the folder's own release, as the operator's user, with the Docker s
 data home and the folder bound at their host paths; `upgrade`, `checkpoint restore`,
 `reset-vector` and `user` run through `docker compose run` of the app service (its network
 and binds); `backup` and `restore` also mount the operator's home directory at its own
-path. `rebuild`, `sync`, `pkg` and `convert` refuse there by name — the folder runs the
+path. `rebuild`, `sync` and `convert` refuse there by name — the folder runs the
 published image as it is; a package joins it while it runs, with `neuralis package install`
 (below) — and `device` needs the CLI from npm. A shell inside the RUNNING
 app container cannot run any of this: the container cannot recreate itself. Say so plainly
@@ -118,15 +119,14 @@ Open the row's reference before running a verb or explaining it to someone.
 | `neuralis up` · `up --foreground` · `status [--json]` · `down` · `setup --native --yes …` | the desktop app's own host (native, no Docker): start, supervise, stop, a new or adopted data home, where its vectors live, one host per data home | `references/desktop-and-native-host.md` |
 | `npm run build && neuralis start` | a source clone run natively, on the port `.env` names | `references/desktop-and-native-host.md` |
 | `neuralis tunnel [on DOMAIN \| off]` · `setup --native --yes --lan on\|off` · `--ollama MODE` | reach it from outside (a Cloudflare named tunnel), the LAN switch, local models | `references/desktop-and-native-host.md` |
-| `neuralis rebuild` | the ONLY supported rebuild; when one is required, the escalation ladder, why a rebuild "changed nothing" | `references/rebuild-and-sync.md` |
+| `neuralis rebuild` | the ONLY supported rebuild; when one is required, the escalation ladder, why a rebuild "changed nothing"; which recorded packages it burns into the image | `references/rebuild-and-sync.md` |
 | `neuralis sync PACKAGE` · `sync status` · `--all` · `--dry-run` | swap one package into the running container without a rebuild (a DEV container); why sync refused | `references/rebuild-and-sync.md` |
 | — | what the image build does, or why a package edit needs a rebuild | `references/build-pipeline.md` |
 | `neuralis update [--apply]` · `--version V` · `--manifest URL_OR_FILE` · `--cli` | move the install to a release line: what moves per channel, the steps `--apply` runs, the way back, a 0.1.0 folder (below) | `references/update-and-upgrade.md` |
 | `neuralis upgrade [--apply]` | raise the stored data formats, app STOPPED; what each release raises and what blocks | `references/update-and-upgrade.md` |
 | `neuralis checkpoint list` · `checkpoint restore ID` | go back one build's data, app STOPPED; a missing credential key file | `references/update-and-upgrade.md` |
-| `neuralis mount add HOST_PATH [--slug NAME \| --neuralis \| --pkg NAME]` · `mount list` · `mount remove …` | make a host folder visible to the container (not attached); the overlay, a package folder, a source over a folder of skills | `references/mounts.md` |
-| `neuralis package list \| install NAME@VERSION \| approve ID \| restart \| update \| remove` | install a finished package into the RUNNING host — the first choice on every install | `references/own-packages.md` |
-| `neuralis pkg list \| add NAME --path\|--tarball\|--version \| remove`, then `rebuild` | build a package into this install's image (npm install folder or clone); developing your own native package; a contested tool name | `references/own-packages.md` |
+| `neuralis mount add HOST_PATH [--slug NAME \| --neuralis]` · `mount list` · `mount remove …` | make a host folder visible to the container (not attached); the overlay, a server folder `package install --on-server` reads, a source over a folder of skills | `references/mounts.md` |
+| `neuralis package list \| install SOURCE \| approve ID \| restart \| update \| remove \| config \| marketplace` | install a package into the RUNNING host — registry, tarball, folder, git, archive or a plugin catalogue's entry, on every install; a code package's level runner (`runners_busy`, internal hosts); developing your own native package; a contested tool name | `references/own-packages.md` |
 | `neuralis device pair \| install \| grant DIR \| status` | the host-access plane: a machine (the server too) as a paired device; why a host command was denied | `references/host-plane.md` |
 | `neuralis user list \| enable EMAIL \| reset-password EMAIL` | break-glass account recovery when nobody can do it in the app | `references/recovery-and-backup.md` |
 | `neuralis reset-vector` | drop the Qdrant collections — a last resort that destroys `brain://` content, not the way to change models | `references/recovery-and-backup.md` |
@@ -141,7 +141,7 @@ stopped:
 
 ```bash
 docker compose stop neuralis
-npx --yes create-neuralis@0.4.2 convert .   # the new layout; your .env, compose files and package lines stay
+npx --yes create-neuralis@0.4.3 convert .   # the new layout; your .env, compose files and package lines stay
 neuralis update --apply                 # the latest release: image tag + companions, then the stack steps of `update --apply`
 ```
 

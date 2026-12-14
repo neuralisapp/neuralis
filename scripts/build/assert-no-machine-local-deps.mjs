@@ -2,10 +2,9 @@
 /**
  * prepack guard: refuse to pack/publish the host while a machine-local
  * (file:/link:) dep line exists — the tarball embeds package.json as-is, so a
- * machine-absolute dev path (written by `pnpm neuralis:pkg add --path`) would
- * ship in the artifact. Canonical rule: build-workspace.mjs (the local-source
- * rule: built into THIS machine's image, never into a public artifact — a pack
- * is one, so it refuses).
+ * machine-absolute dev path (a line typed by hand) would ship in the artifact.
+ * Canonical rule: build-workspace.mjs (the local-source rule: never in a
+ * public artifact — a pack is one, so it refuses).
  *
  * NEURALIS_PACK_AUDIT=1 bypasses the refusal — set ONLY by the packlist audit
  * test, which needs the real byte content on a dev machine. Publishes run from
@@ -26,6 +25,6 @@ const offenders = Object.entries(manifest.dependencies ?? {}).filter(
 if (offenders.length > 0 && process.env.NEURALIS_PACK_AUDIT !== '1') {
   console.error('[assert-no-machine-local-deps] refusing to pack: machine-local dep line(s) present:');
   for (const [name, spec] of offenders) console.error(`  ${name}: ${spec}`);
-  console.error('Remove them first (pnpm neuralis:pkg remove <name>) — publishes run from a clean checkout.');
+  console.error('Delete them from package.json first — publishes run from a clean checkout; a package folder joins a host with `neuralis package install <folder>`.');
   process.exit(1);
 }

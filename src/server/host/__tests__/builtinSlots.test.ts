@@ -4,12 +4,12 @@
  * and #8 (R2 ordering: exclusion BEFORE trust-overwrite).
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { selectBuiltinPackageIds, assignBuiltinProvenance, builtinDependencyLines, discoverBuiltinRoots, resolveHostRoot, HOST_ROOT, type DepManifest } from '../builtinSlots';
-import type { PackageDefinition } from '@neuralis/package-system/contracts';
+import { selectBuiltinPackageIds, assignBuiltinProvenance, builtinDependencyLines, codeReachOf, codeReachOfRows, discoverBuiltinRoots, isLoadableRuntimeRow, resolveHostRoot, runtimeRowOf, HOST_ROOT, type DepManifest } from '../builtinSlots';
+import { installScopeKey, type InstallRecord, type PackageDefinition } from '@neuralis/package-system/contracts';
 
 const FIXTURE_DEPS: Record<string, string> = {
   '@acme/demo': 'file:/somewhere/acme-demo',
@@ -189,7 +189,8 @@ describe('discoverBuiltinRoots (host deps ∪ the runtime install record)', () =
     if (!(path in manifests)) throw new Error(`cannot resolve ${name}`);
     return path;
   };
-  const discover = (recordLines: Record<string, string>) => discoverBuiltinRoots({
+  const discover = (recordLines: Record<string, string>, hostRoot = '/nohost') => discoverBuiltinRoots({
+    hostRoot,
     hostLines: { '@neuralis/agent-core': 'workspace:*', zod: '^3' },
     recordLines,
     resolveHost: resolver('/host/nm'),
@@ -217,5 +218,140 @@ describe('discoverBuiltinRoots (host deps ∪ the runtime install record)', () =
   it('no record: exactly the host discovery', () => {
     const found = discover({});
     expect([...found.roots.keys()]).toEqual(['@neuralis/agent-core']);
+  });
+
+  it('the third arm: the host root itself under `neuralis`, by the same exclusion order; a record line of that name is shadowed', () => {
+    manifests['/host/package.json'] = { neuralis: { id: 'neuralis' } };
+    manifests['/refhost/package.json'] = { neuralis: { referenceOnly: true } };
+    manifests['/plainhost/package.json'] = {};
+    const found = discover({ neuralis: 'x', '@acme/late': '1.0.0' }, '/host');
+    expect([...found.roots]).toEqual([
+      ['@neuralis/agent-core', '/host/nm/@neuralis/agent-core'],
+      ['neuralis', '/host'],
+      ['@acme/late', '/rec/nm/@acme/late'],
+    ]);
+    expect(found.shadowed).toEqual(['neuralis']);
+    expect([...found.runtimeInstalled]).toEqual(['@acme/late']);
+    for (const root of ['/refhost', '/plainhost', '/nohost']) expect(discover({}, root).roots.has('neuralis')).toBe(false);
+  });
+});
+
+describe('the host package in this process (every caller of the root map)', () => {
+  it('is a builtin rooted at HOST_ROOT, never require-resolved, and loads markdown-only', async () => {
+    const slots = await import('../builtinSlots');
+    expect(slots.BUILTIN_PACKAGE_IDS.has('neuralis')).toBe(true);
+    expect(slots.BUILTIN_ROOTS.get('neuralis')).toBe(HOST_ROOT);
+    expect(slots.resolveBuiltinRoot('neuralis')).toBe(HOST_ROOT);
+    expect([...slots.BUILTIN_LOAD_OPTIONS]).toEqual([['neuralis', { contributions: 'markdown-only' }]]);
+    const [definition] = await slots.readBuiltinManifests(new Map([['neuralis', HOST_ROOT]]));
+    expect(definition).toMatchObject({ id: 'neuralis', name: 'neuralis', source: { kind: 'neuralis' }, access: { trust: 'native' } });
+    // builtinFeatures reads every builtin's root through the same resolver: the host's block adds no feature.
+    const { getNativeFeatures } = await import('../builtinFeatures');
+    expect(() => getNativeFeatures()).not.toThrow();
+    // The UI module table resolves it too: no `app/` tree, no module, so no sheet source.
+    const ui = await import('../../packages/packageUiModules');
+    expect(ui.isNativeBuiltin(definition)).toBe(true);
+    expect(ui.packageSheetSources(HOST_ROOT, false)).toEqual([]);
+  });
+
+  it('enforceBuiltinLoadModes: a builtin loaded in another mode than the host named is unloaded (fail closed); the named mode stays', async () => {
+    const { enforceBuiltinLoadModes } = await import('../builtinSlots');
+    const modes = new Map([['neuralis', { contributions: 'markdown-only' as const }]]);
+    const errors: unknown[] = [];
+    const loaderWith = (loadOptions: { contributions?: 'all' | 'markdown-only' } | undefined) => {
+      const unloaded: string[] = [];
+      return {
+        unloaded,
+        getStatus: (id: string) => (id === 'neuralis' ? { packageId: id, definition: { id, name: id }, status: 'loaded' as const, ...(loadOptions ? { loadOptions } : {}) } : undefined),
+        unload: async (id: string) => { unloaded.push(id); return true; },
+      };
+    };
+    const ignored = loaderWith(undefined);
+    expect(await enforceBuiltinLoadModes(ignored, modes, { error: (_m, meta) => errors.push(meta) })).toEqual(['neuralis']);
+    expect(ignored.unloaded).toEqual(['neuralis']);
+    expect(errors).toEqual([{ packageId: 'neuralis', wanted: 'markdown-only', loaded: 'all' }]);
+    const honoured = loaderWith({ contributions: 'markdown-only' });
+    expect(await enforceBuiltinLoadModes(honoured, modes, { error: () => {} })).toEqual([]);
+    expect(honoured.unloaded).toEqual([]);
+  });
+
+  it('a NEURALIS_BUILTINS override keeps the host package', async () => {
+    const before = process.env.NEURALIS_BUILTINS;
+    process.env.NEURALIS_BUILTINS = '@neuralis/agent-core';
+    try {
+      vi.resetModules();
+      const slots = await import('../builtinSlots');
+      expect([...slots.BUILTIN_PACKAGE_IDS]).toEqual(['@neuralis/agent-core', 'neuralis']);
+      expect(slots.BUILTIN_ROOTS.get('neuralis')).toBe(slots.HOST_ROOT);
+      expect(slots.BUILTIN_LOAD_OPTIONS.get('neuralis')).toEqual({ contributions: 'markdown-only' });
+    } finally {
+      if (before === undefined) delete process.env.NEURALIS_BUILTINS;
+      else process.env.NEURALIS_BUILTINS = before;
+      vi.resetModules();
+    }
+  });
+});
+
+describe('codeReachOf — how a loaded code package reaches a caller (three answers, fail closed)', () => {
+  const codeRow = (scope: InstallRecord['scope'], over: Partial<InstallRecord> = {}): InstallRecord => ({
+    name: 'harlow-tools', kind: 'code', scope, source: { source: 'upload', filename: 'harlow-tools-0.1.0.tgz' }, origin: 'local',
+    pin: { integrity: 'sha512-AAAA' }, contentHash: 'b'.repeat(64), state: 'installed', approvedAt: '2026-11-27T10:00:00.000Z', approvedBy: 'u-owner', ...over,
+  } as InstallRecord);
+  const maya = { projectId: 'harlow', userId: 'u-maya' };
+
+  it('no runtime row, or one for every project, is exempt — the image\'s, the host\'s or a platform package', () => {
+    expect(codeReachOfRows([], maya)).toBe('exempt');
+    expect(codeReachOfRows([codeRow({ level: 'platform' })], maya)).toBe('exempt');
+    expect(codeReachOfRows([codeRow({ level: 'platform' }, { for: { projects: [] } })], maya)).toBe('exempt');
+    expect(codeReachOfRows([codeRow({ level: 'project', projectId: 'test' }), codeRow({ level: 'platform' })], maya)).toBe('exempt');
+  });
+
+  it('a row that reaches the caller is reaches; its scope and audience decide, never the name', () => {
+    expect(codeReachOfRows([codeRow({ level: 'project', projectId: 'harlow' })], maya)).toBe('reaches');
+    expect(codeReachOfRows([codeRow({ level: 'platform' }, { for: { projects: ['harlow'] } })], maya)).toBe('reaches');
+    expect(codeReachOfRows([codeRow({ level: 'user', projectId: 'harlow', userId: 'u-maya' })], maya)).toBe('reaches');
+  });
+
+  it('a name whose runtime rows reach nobody here is hidden, never exempt', () => {
+    expect(codeReachOfRows([codeRow({ level: 'project', projectId: 'harlow' })], { projectId: 'test', userId: 'u-maya' })).toBe('hidden');
+    expect(codeReachOfRows([codeRow({ level: 'platform' }, { for: { projects: ['test'] } })], maya)).toBe('hidden');
+    expect(codeReachOfRows([codeRow({ level: 'user', projectId: 'harlow', userId: 'u-jordan' }), codeRow({ level: 'agent', projectId: 'harlow', userId: 'u-maya', agentId: 'a-builder' })], maya)).toBe('hidden');
+  });
+
+  it('this process: an id no runtime row loaded is exempt and has no row', () => {
+    expect(codeReachOf('@neuralis/agent-core', maya)).toBe('exempt');
+    expect(runtimeRowOf('@neuralis/agent-core', maya)).toBeUndefined();
+    expect(runtimeRowOf('@neuralis/agent-core')).toBeUndefined();
+  });
+
+  it('a start loads a platform code row of any audience — a project, user or agent row never loads in the host', () => {
+    expect(isLoadableRuntimeRow(codeRow({ level: 'platform' }))).toBe(true);
+    expect(isLoadableRuntimeRow(codeRow({ level: 'platform' }, { state: 'linked', source: { source: 'path', path: '/srv/p' }, pin: undefined }))).toBe(true);
+    expect(isLoadableRuntimeRow(codeRow({ level: 'platform' }, { for: { projects: ['harlow'] } }))).toBe(true);
+    expect(isLoadableRuntimeRow(codeRow({ level: 'project', projectId: 'harlow' }))).toBe(false);
+    expect(isLoadableRuntimeRow(codeRow({ level: 'platform' }, { state: 'image' }))).toBe(false);
+  });
+
+  it('a row installed while the host runs is read by every copy of this module (a route bundle sees what the install wrote)', async () => {
+    vi.resetModules();
+    const writer = await import('../builtinSlots');
+    vi.resetModules();
+    const reader = await import('../builtinSlots');
+    expect(reader).not.toBe(writer);
+    const live = codeRow({ level: 'agent', projectId: 'harlow', userId: 'u-maya', agentId: 'builder' }, { name: 'live-tools', installedBy: { via: 'agent', agentId: 'builder' } });
+    const key = installScopeKey(live.scope);
+    writer.setHostedRuntimeRow('live-tools', key, live);
+    try {
+      expect(reader.isHostedName('live-tools')).toBe(true);
+      expect(reader.hostedNames()).toContain('live-tools');
+      expect(reader.hostedRuntimeRow('live-tools', key)).toBe(live);
+      expect(reader.hostedRowsIn('live-tools', 'harlow')).toEqual([live]);
+      expect(reader.hostedRowsIn('live-tools', 'elsewhere')).toEqual([]);
+      expect(reader.codeReachOf('live-tools', { projectId: 'harlow', userId: 'u-maya', agentId: 'builder' })).toBe('reaches');
+    } finally {
+      writer.setHostedRuntimeRow('live-tools', key, null);
+      vi.resetModules();
+    }
+    expect(reader.isHostedName('live-tools')).toBe(false);
   });
 });

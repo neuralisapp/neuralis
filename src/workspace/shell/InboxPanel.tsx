@@ -11,6 +11,7 @@ import {
   fetchNotificationGroups,
   fetchNotifications,
   markNotificationsRead,
+  openNotificationRow,
   useUnreadTotal,
   type InboxView,
   type NotificationGroup,
@@ -20,7 +21,7 @@ import type { PackageDockItem } from '../packages/dockRuntime';
 import { resolveDockIcon } from './dockIcons';
 import { packageDockKey } from './dockOrder';
 import { usePackageDockItems } from './useDockItems';
-import { NotificationRowButton, openNotificationRow } from './NotificationPopover';
+import { NotificationRowButton } from './NotificationPopover';
 import { NotificationPrefs } from './NotificationPrefs';
 
 /** Rows a collapsed group shows; the chevron appears past it. */

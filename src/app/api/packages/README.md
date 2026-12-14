@@ -20,7 +20,13 @@ platform-bearer path):
    (`tryResolveSessionTicket` → runtime `session-ticket-verifier` service) recovers the
    real `SessionContext` from the live stream scope — the route uses its
    `userId`/`projectId`/`role`/`grantedFeatures` directly (no caller-supplied
-   identity). A successful call is audited `audit.action: 'skill.session_call'`.
+   identity). A background command's own ticket (the verify answer carries
+   `shellId`) is narrowed on every call to the caller's LIVE role in the project
+   the route already loads (`narrowToLiveRole` beside `resolveProjectRoleContext`,
+   never wider than the issue-time snapshot; no live role ⇒ `403 not_a_member`)
+   and passes the `mustChangePassword` gate; a stream or background-subagent
+   ticket keeps its snapshot. A successful call is audited `audit.action:
+   'skill.session_call'` (with the narrowed role and `shellId` for a command).
 3. An external client's OAuth bearer for the host API resource
    (`<canonical app origin>/api`, scope `routes:call` — the `@neuralis/cli`), tried
    only when neither a cookie nor a ticket header is present.
@@ -30,7 +36,10 @@ platform-bearer path):
    COOKIE arm's account gates — an active account, `mustChangePassword` ⇒ 403,
    live membership — never the ticket's, a supplied project or agent id may only
    agree with the token's, and `interactive` is false — the route request carries
-   `oauthClient {clientId, scope}` instead, a label and never an authority; the
+   `oauthClient {clientId, scope}` instead — the id is a label; agent-core's CLI-person gate reads
+   the consented scope instead (two older consumers still read the id: admin's install-approval
+   agent-run check and the device-pair person channel — booked); the consented scope `person:act` (only `neuralis-cli` may request
+   it, loopback redirect only) is what agent-core's CLI-person gate reads; the
    cookie and OAuth arms also stamp `sessionEpoch` (a ticket carries neither). A refusal is `401` with an
    RFC 9728 `WWW-Authenticate` challenge (`resource_metadata` points at
    `/.well-known/oauth-protected-resource/api` on the MCP port) and audits
@@ -84,12 +93,12 @@ the mime and serves the active-document class (SVG, HTML, XML) as
 be described as sufficient alone: this one is host config a deployment could
 reorder, and the package cannot see the wire.
 
-**And the rule is untrusted-GUEST containment, not just authoring hygiene — so
-it is not deletable on the grounds that no native route needs it.**
-`PackageWasmRunner` returns the WASM guest's own `PackageRouteResponse`, headers
-included, and this route forwards a non-JSON content-type verbatim; an untrusted
-`_packages/` drop can therefore emit `content-type: text/html`. The `sandbox`
-directive is what stops that from becoming a live document on the app origin.
+**And the rule is containment of bytes we did not write, not just authoring
+hygiene — so it is not deletable on the grounds that no route of ours emits
+HTML.** This route forwards a non-JSON content-type verbatim, and brain-core
+`raw` serves member-written files while the machine-core stream lane relays
+the virtual desktop's own HTTP responses, headers included. The `sandbox` directive is what stops one mime slip
+there from becoming a live document on the app origin.
 
 Two shapes worth knowing so they are not misread later: an `attachment` response
 is unaffected by `sandbox` (download blocking reads the INITIATOR document's
@@ -143,7 +152,7 @@ reads the same projection through `hostPorts.presence`.
 
 ## Package Management Routes
 
-Install, publish, rescan, build, trust, query, and command routes are host-owned because they affect package lifecycle and project state. They should never trust caller-provided project roots and should be restricted to owner/admin users or explicit package-management features.
+Rescan, query and command routes are host-owned (a package is installed through `@neuralis/admin/platform-packages` and `project-packages/installed`, never a host route of its own) because they affect package lifecycle and project state. They should never trust caller-provided project roots and should be restricted to owner/admin users or explicit package-management features.
 
 ## Identity-Free Package Asset Scope
 

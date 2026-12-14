@@ -33,7 +33,7 @@
 
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import { mkdir, writeFile, access, stat, readFile } from 'node:fs/promises';
+import { mkdir, writeFile, access, stat, readFile, rm, copyFile } from 'node:fs/promises';
 import { constants as fsConstants, existsSync, readFileSync } from 'node:fs';
 import { randomBytes, randomUUID, createCipheriv, createHash, hkdf } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -121,16 +121,21 @@ import {
   NO_BUILD_INPUTS,
   OPERATOR_IMAGE_DIR,
   buildComposeContent,
+  SECCOMP_PROFILE_FILE,
   writeDesktopCompanionCompose,
   hostReachableUrl,
+  burnContextFiles,
+  burnSummary,
+  burnsAnything,
   operatorDependencies,
+  planBurn,
   planOperatorImage,
   resolveBuildInputs,
+  takeOverOperatorLines,
   type BuildInputs,
   type ComposeEmitInput,
   type OperatorImage,
 } from './setup/compose.mts';
-import { listLocalSources } from './build/build-workspace.mjs';
 import {
   assessQdrantGap,
   binaryInstallProbe,
@@ -244,7 +249,7 @@ async function askChoice(prompt: string, options: string[], defaultIdx = 0): Pro
 // ── Types ──────────────────────────────────────────────────────
 
 const DEFAULT_MACHINE_VARIANT: MachineVariant = {
-  key: 'ubuntu-xfce', label: 'Ubuntu + XFCE', derivativeImage: 'neuralisapp/webtop-ubuntu-xfce:0.4.2',
+  key: 'ubuntu-xfce', label: 'Ubuntu + XFCE', derivativeImage: 'neuralisapp/webtop-ubuntu-xfce:0.4.3',
 };
 
 // ── Inline crypto for CredentialStore writes ──────────────────
@@ -2187,10 +2192,12 @@ async function generateComposeFile(
   }
 
   if (shouldWrite) {
-    // The compose file binds `<home>/checkpoints`; created here, by the setup
-    // user, so Docker never creates the bind source root-owned.
-    await mkdir(join(opts.dataHome, 'checkpoints'), { recursive: true, mode: 0o700 });
+    // The compose file binds `<home>/checkpoints`, `<home>/packages` and `<home>/tmp`; created
+    // here, by the setup user, so Docker never creates a bind source root-owned.
+    for (const dir of ['checkpoints', 'packages', 'tmp']) await mkdir(join(opts.dataHome, dir), { recursive: true, mode: 0o700 });
     await writeFile(composePath, content, 'utf-8');
+    // The app service's seccomp profile rides beside it (`security_opt`), from this package.
+    await copyFile(join(opts.packageDir, 'docker', SECCOMP_PROFILE_FILE), join(configDir, SECCOMP_PROFILE_FILE));
     info(`docker-compose.yml written to ${c.bold}${composePath}${c.reset}`);
     if (input.operatorImage) {
       await mkdir(input.operatorImage.contextDir, { recursive: true });
@@ -2199,21 +2206,28 @@ async function generateComposeFile(
       }
       info(`derived image ${c.bold}${input.operatorImage.name}${c.reset} — its build context in ${c.dim}${input.operatorImage.contextDir}${c.reset}`);
     }
+    // The monorepo build reads the burn from its own named context (`target: burned`).
+    const burnDir = input.build.burn.contextDir;
+    if (burnDir) {
+      await rm(burnDir, { recursive: true, force: true });
+      await mkdir(burnDir, { recursive: true, mode: 0o700 });
+      for (const [name, text] of Object.entries(burnContextFiles(input.build.burn))) await writeFile(join(burnDir, name), text, 'utf-8');
+      info(`the ${burnSummary(input.build.burn)} — in ${c.dim}${burnDir}${c.reset}`);
+    }
   } else {
     step('docker-compose.yml kept unchanged');
   }
 }
 
 /**
- * An npm install folder's derived image: its operator packages over the release
- * image (`planOperatorImage`). The monorepo builds the whole image, and an
- * install with no operator package runs the release image as is.
+ * An npm install folder's derived image: the burn over the release image
+ * (`planOperatorImage`). The monorepo builds the whole image (its `burned`
+ * stage), and an install with nothing to burn runs the release image as is.
  */
 function operatorImageFor(input: ComposeEmitInput, configDir: string, dirs: { installDir: string; packageDir: string }): OperatorImage | null {
   // An image-only folder has no package list: it runs the release image as is.
   if (input.monorepo || !input.imageTag || installKindOf(dirs.installDir) === 'image') return null;
   return planOperatorImage({
-    installManifest: JSON.parse(readFileSync(join(dirs.installDir, 'package.json'), 'utf-8')) as unknown,
     contextDir: join(configDir, OPERATOR_IMAGE_DIR),
     composeProject: input.composeProject,
     imageTag: input.imageTag,
@@ -2263,32 +2277,22 @@ function composeInputFromSetup(config: SetupConfig, env: DetectedEnv, qdrantImag
 }
 
 /**
- * The build's inputs (local package contexts, the build-state folder, the
- * `.npmrc` secret), read from the install folder's package.json — the
- * dependency set the build installs: the monorepo's whole image, or an npm
- * install folder's derived image. Any other image channel never builds, so a
- * local package registered there is named rather than silently left out of a
+ * The build's inputs (the burn, the build-state folder, the `.npmrc` secret):
+ * the monorepo's whole image and an npm install folder's derived image read
+ * the burn from the install record. Any other image channel never builds, so a
+ * pinned package of the record is named rather than silently left out of a
  * pulled image.
  */
 function buildInputsFor(env: DetectedEnv, npmrcPath: string | undefined): BuildInputs {
   // An image-only folder pulls a prebuilt image and has no package list to read.
   if (installKindOf(env.projectRoot) === 'image') return NO_BUILD_INPUTS;
   const manifest = JSON.parse(readFileSync(join(env.projectRoot, 'package.json'), 'utf-8')) as unknown;
-  if (!env.isClone && operatorDependencies(manifest) !== null) {
-    return resolveBuildInputs({ hostDir: env.projectRoot, repoRoot: env.projectRoot, neuralisHome: env.neuralisHome, npmrcPath });
+  if (env.isClone || operatorDependencies(manifest) !== null) {
+    return resolveBuildInputs({ hostDir: env.projectRoot, neuralisHome: env.neuralisHome, npmrcPath, monorepo: env.isClone });
   }
-  if (!env.isClone) {
-    for (const source of listLocalSources(manifest)) {
-      warn(`${source.name} (${source.spec}) is a local package, and this channel pulls a prebuilt image — it is not in it.`);
-    }
-    return NO_BUILD_INPUTS;
-  }
-  return resolveBuildInputs({
-    hostDir: env.projectRoot,
-    repoRoot: join(env.projectRoot, '..'),
-    neuralisHome: env.neuralisHome,
-    npmrcPath,
-  });
+  const { plan } = planBurn(env.neuralisHome);
+  if (burnsAnything(plan)) warn(`${Object.keys(plan.dependencies).join(', ')}: pinned in the install record, and this channel pulls a prebuilt image — not in it.`);
+  return NO_BUILD_INPUTS;
 }
 
 /**
@@ -2353,7 +2357,7 @@ function composeInputFromExisting(
     tunnel: tunnelDomainOf(envVars) !== null,
     neuralisHome: hostHome,
     machine: {
-      image: machineEnv('NEURALIS_MACHINE_IMAGE', 'neuralisapp/webtop-ubuntu-xfce:0.4.2'),
+      image: machineEnv('NEURALIS_MACHINE_IMAGE', 'neuralisapp/webtop-ubuntu-xfce:0.4.3'),
       screen: machineEnv('NEURALIS_MACHINE_SCREEN', '1920x1080'),
       sidecarPort: Number(envVars.NEURALIS_MACHINE_SIDECAR_PORT) || 9400,
       cdpPort: Number(envVars.NEURALIS_MACHINE_CDP_PORT) || 9222,
@@ -2444,6 +2448,7 @@ async function runComposeOnly(
     warn('platform.json not readable — assuming no compose-managed Ollama.');
   }
 
+  await takeOverOnce(ctx.installDir, env.neuralisHome);
   const input = composeInputFromExisting(envVars, platformConfig, env, hostIdentity);
 
   // Fail LOUD before writing anything: in docker mode the emitted compose
@@ -2494,6 +2499,30 @@ async function runComposeOnly(
   await generateComposeFile(input, configDir, { askOverwrite: false, version, installDir: ctx.installDir, packageDir: ctx.packageDir, dataHome: env.neuralisHome });
   // A folder set up before the record existed gets its row at its first regeneration.
   await recordInstall(env.neuralisHome, configDir);
+}
+
+/**
+ * An npm install folder's operator lines, written by a release before the
+ * install record, move into the record (`takeOverOperatorLines`) — only once
+ * no offline upgrade is pending: the record's own upgrade writes the record
+ * file, so before it the take-over waits and says when it runs.
+ */
+async function takeOverOnce(installDir: string, neuralisHome: string): Promise<void> {
+  if (installKindOf(installDir) !== 'folder') return;
+  const lines = operatorDependencies(JSON.parse(readFileSync(join(installDir, 'package.json'), 'utf-8')) as unknown) ?? {};
+  if (Object.keys(lines).length === 0) return;
+  const { pendingUpgrades, UPGRADES_DIR } = await import('./upgrade.mts');
+  const pending = await pendingUpgrades(UPGRADES_DIR, join(neuralisHome, 'app'));
+  if (pending.length > 0) {
+    warn(`package.json carries ${Object.keys(lines).length} operator line(s) (${Object.keys(lines).join(', ')}); they move into the install record once \`${spell('upgrade --apply')}\` has run — the next \`${spell('setup --compose-only')}\` or \`${spell('rebuild')}\` does it.`);
+    return;
+  }
+  const result = takeOverOperatorLines({ installDir, neuralisHome });
+  for (const t of result.taken) info(`${c.bold}${t.name}${c.reset} (${t.line}) → the install record, ${t.state} — \`${spell('rebuild')}\` burns it into this install's image`);
+  for (const k of result.kept) warn(`${k.name} (${k.line}) stays in package.json: ${k.why}`);
+  if (result.backup) {
+    step(`${c.dim}package.json before the take-over: ${result.backup} — the way back: copy it over package.json and restore the update's checkpoint (\`${spell('checkpoint list')}\`).${c.reset}`);
+  }
 }
 
 // ── Existing Setup Check ───────────────────────────────────────

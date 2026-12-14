@@ -1,10 +1,10 @@
 /**
  * The builtin grant-change record (`<appRoot>/config/builtin-removals.json`) —
- * its ONE reader and ONE writer. Two writers add rows: the operator command
- * `neuralis pkg add|remove` (the image lane) and the runtime install
- * transaction (`install/platformPackages.ts`); the boot applies them once
- * (`reconcileBuiltinGrantChanges.ts`). No import beyond `node:` and the
- * kernel, so the operator CLI loads it under tsx without the host's stores.
+ * its ONE reader and ONE writer. The install transaction
+ * (`install/platformPackages.ts`) adds a row for every recorded package — the
+ * runtime ones and the ones waiting for the next image build alike; the boot
+ * applies them once (`reconcileBuiltinGrantChanges.ts`). No import beyond
+ * `node:` and the kernel.
  *
  * Cost: one read and at most one rename-write of a file bounded by the
  * pending add/remove count, per recorded change.

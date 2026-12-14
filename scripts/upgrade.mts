@@ -54,6 +54,7 @@ import {
 import { appPort, checkOffline, checkpointsArePersistent, composeProbe, httpProbe, type OfflineVerdict } from './checkpoint.mts';
 import { CliExit, type CliContext } from './cli/registry.mts';
 import { spell } from './cli/spelling.mts';
+import { BLOCKING_HEADING, blockingRefusal, checkpointTakenOpening, moduleAppliedLine, NOTHING_TO_UPGRADE, RESUMING_MARKER } from './cli/upgradeLines.mts';
 import { loadHostEnv } from './setup/detect.mts';
 import { HOST_CONFIG_SETTINGS } from '../src/server/config/hostConfigSettings.ts';
 
@@ -210,31 +211,12 @@ export async function pendingUpgrades(modulesDir: string, appRoot: string): Prom
   const modules = await loadUpgradeModules(modulesDir);
   const ledgerExisted = existsSync(join(appRoot, DATA_FORMAT_LEDGER_RELATIVE_PATH));
   const { selection } = selectPendingUpgrades(modules, await readDataFormatLedger(appRoot), ledgerExisted);
-  return selection.map(({ module, pending, resuming }) => `${module.id}: ${pending.map((k) => `${k.kind} → v${k.to}`).join(', ')}${resuming ? ' (resuming)' : ''}`);
+  return selection.map(({ module, pending, resuming }) => `${module.id}: ${pending.map((k) => `${k.kind} → v${k.to}`).join(', ')}${resuming ? RESUMING_MARKER : ''}`);
 }
 
-/** The apply's checkpoint line — the one place it is worded, and read back by `update --apply`. */
+/** The apply's checkpoint line — its opening is `cli/upgradeLines.mts`'s (the readers' side), the restore command is spelled here. */
 export function checkpointTakenLine(id: string): string {
-  return `Checkpoint ${id} taken (\`${spell(`checkpoint restore ${id}`)}\` goes back to it).`;
-}
-
-/** The checkpoint id an `upgrade --apply` run printed; null when it took none (nothing pending, or a resumed run). */
-export function checkpointFromUpgradeOutput(output: string): string | null {
-  return /Checkpoint (\S+) taken \(/.exec(output)?.[1] ?? null;
-}
-
-/** The line an apply prints when no data format was raised — a caller parsing the output reads it through `upgradeRaisedNothing`. */
-const NOTHING_TO_UPGRADE = 'Nothing to upgrade: every offline data format is current.';
-
-export function upgradeRaisedNothing(output: string): boolean {
-  return output.includes(NOTHING_TO_UPGRADE);
-}
-
-/** The marker an apply prints beside each module it resumes — an earlier run wrote, so its checkpoint is the way back. */
-const RESUMING_MARKER = ' (resuming)';
-
-export function upgradeResumed(output: string): boolean {
-  return output.includes(RESUMING_MARKER);
+  return `${checkpointTakenOpening(id)}\`${spell(`checkpoint restore ${id}`)}\` goes back to it).`;
 }
 
 export async function runUpgrade(opts: UpgradeOptions): Promise<UpgradeOutcome> {
@@ -265,9 +247,9 @@ export async function runUpgrade(opts: UpgradeOptions): Promise<UpgradeOutcome> 
   // Dry run or apply alike: the list first, then one verdict — before any checkpoint or ledger write.
   // The verdict carries the lines too: a caller that shows only the error (stderr) still names them.
   if (blockers.length > 0) {
-    opts.log('Blocking (module: project · kind · file · field · reference · reason):');
+    opts.log(BLOCKING_HEADING);
     for (const line of blockers) opts.log(`  ${line}`);
-    throw new Error(`${blockers.length} blocking item(s): ${[...remedies].join('; ')}.\n${blockers.map((line) => `  ${line}`).join('\n')}`);
+    throw new Error(`${blockingRefusal(blockers.length)}: ${[...remedies].join('; ')}.\n${blockers.map((line) => `  ${line}`).join('\n')}`);
   }
   if (!opts.apply) {
     opts.log('Dry run — nothing was changed. Re-run with --apply to upgrade.');
@@ -283,7 +265,7 @@ export async function runUpgrade(opts: UpgradeOptions): Promise<UpgradeOutcome> 
   await markDataFormatUpgrade(opts.roots.appRoot, marks, 'begin');
   for (const { module } of selection) {
     await module.apply(ctx);
-    opts.log(`${module.id}: applied.`);
+    opts.log(moduleAppliedLine(module.id));
   }
   await markDataFormatUpgrade(opts.roots.appRoot, marks, 'complete');
   if (opts.keepCheckpoints !== undefined) {

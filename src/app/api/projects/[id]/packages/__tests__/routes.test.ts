@@ -1,5 +1,5 @@
 /**
- * The cookie doors of project-package governance — list, trust, build and the
+ * The cookie doors of project-package governance — list, trust and the
  * access feature — over the ONE shared body in `rescanProjectPackages.ts`
  * (the admin `project-packages` route reaches the same body through the
  * package-maintenance port).
@@ -33,24 +33,24 @@ import { packageInstanceId } from '@neuralis/package-system/contracts';
 
 const h = vi.hoisted(() => ({
   manager: true,
-  granted: ['packages.manage'] as string[],
-  project: { id: 'p1', packageTrust: {} as Record<string, string>, packageAccessFeature: {} as Record<string, string> },
+  granted: ['project.packages'] as string[],
+  project: { id: 'p1', packageTrust: {} as Record<string, string>, packageAccessFeature: {} as Record<string, string>, packageCallApprovals: {} as Record<string, unknown[]> },
   records: new Map<string, { packageId: string; packageRoot: string; ownerScope?: unknown; ownerOrigin?: unknown; definition: Record<string, unknown> }>(),
   registry: new Map<string, Record<string, unknown>>(),
   owners: new Map<string, unknown>(),
   origins: new Map<string, unknown>(),
-  status: new Map<string, { status: string; reason?: string }>(),
+  status: new Map<string, { status: string; reason?: string; declaredAppCalls?: Array<{ package: string; methods: string[]; path: string }> }>(),
   activated: [] as string[],
   trustWrites: [] as unknown[][],
   featureWrites: [] as unknown[][],
+  approvalWrites: [] as unknown[][],
   audit: [] as Array<Record<string, unknown>>,
   reloads: [] as string[],
-  hasSource: true,
-  toolchain: true,
-  buildError: null as Error | null,
   disabledRows: [] as Array<{ packageId: string; sourceSlug: string; name: string; version?: string; originUri: string; ownerScope: unknown }>,
   readableDisabled: new Map<string, string[]>(),
   disabledAsks: [] as string[],
+  /** `@neuralis/brain-core`'s install-row reach per caller; default: no row (`exempt`). */
+  reach: ((_caller: { projectId: string; userId?: string }) => 'exempt') as (caller: { projectId: string; userId?: string }) => 'exempt' | 'reaches' | 'hidden',
 }));
 
 vi.mock('@/server/auth/session', () => ({ requireSession: async () => ({ id: 'u1' }) }));
@@ -70,6 +70,7 @@ vi.mock('@/server/store/ProjectStore', () => ({
   getProjectById: async (projectId: string) => (projectId === h.project.id ? h.project : null),
   setPackageTrust: async (...args: unknown[]) => { h.trustWrites.push(args); return true; },
   setPackageAccessFeature: async (...args: unknown[]) => { h.featureWrites.push(args); return true; },
+  setPackageCallApprovals: async (...args: unknown[]) => { h.approvalWrites.push(args); return true; },
 }));
 vi.mock('@/server/store/AuditStore', () => ({ writeAuditLog: async (entry: Record<string, unknown>) => { h.audit.push(entry); } }));
 vi.mock('@/server/packages/projectPackages', () => ({
@@ -80,6 +81,7 @@ vi.mock('@/server/packages/projectPackages', () => ({
     ...h.disabledRows.map((row) => ({ packageId: row.packageId, source: 'local-dir', sourceDisabled: true, sourceSlug: row.sourceSlug })),
   ],
   listDisabledPackageRows: () => h.disabledRows,
+  packageOriginDevice: () => undefined,
   resetProjectPackageActivation: () => {},
   resyncProjectPackages: async () => ({ scanned: 0, errors: [] }),
 }));
@@ -99,18 +101,18 @@ vi.mock('@/server/packages/runtime', () => ({
 }));
 vi.mock('@/server/host/builtinSlots', () => ({
   BUILTIN_PACKAGE_IDS: new Set(['@neuralis/brain-core']),
-  resolveGuestPdkPath: () => '/pdk',
-}));
-vi.mock('@neuralis/package-system/runtime/wasm-build', () => ({
-  hasSourceCode: () => h.hasSource,
-  hasWasmToolchain: () => h.toolchain,
-  buildWasmPackage: async () => { if (h.buildError) throw h.buildError; return '/abs/dist/package.wasm'; },
+  RUNTIME_INSTALL_DISCOVERY: { installed: new Set(['@neuralis/brain-core']), rows: [] },
+  codeReachOf: (_id: string, caller: { projectId: string; userId?: string }) => h.reach(caller),
+  runtimeRowOf: () => undefined,
+  hostedNames: () => [],
+  isHostedName: () => false,
+  hostedAgentApprovedIn: () => false,
 }));
 
 import { GET as LIST } from '../route';
 import { PUT as TRUST } from '../[slug]/trust/route';
-import { POST as BUILD } from '../[slug]/build/route';
 import { PUT as ACCESS } from '../[slug]/access-feature/route';
+import { PUT as CALLS } from '../[slug]/calls/route';
 
 const id = (dir: string, scope: SourceScope = { kind: 'project' }): string => packageInstanceId({ originUri: `packages://${dir}`, projectId: 'p1', scope });
 const OWN = id('demo');
@@ -134,9 +136,10 @@ const post = () => new Request('http://h/x', { method: 'POST' }) as never;
 
 beforeEach(() => {
   h.manager = true;
-  h.granted = ['packages.manage'];
+  h.granted = ['project.packages'];
   h.project.packageTrust = {};
   h.project.packageAccessFeature = {};
+  h.project.packageCallApprovals = {};
   for (const map of [h.records, h.registry, h.owners, h.origins, h.status]) map.clear();
   h.activated = [];
   h.disabledRows = [];
@@ -144,11 +147,10 @@ beforeEach(() => {
   h.disabledAsks = [];
   h.trustWrites = [];
   h.featureWrites = [];
+  h.approvalWrites = [];
   h.audit = [];
   h.reloads = [];
-  h.hasSource = true;
-  h.toolchain = true;
-  h.buildError = null;
+  h.reach = () => 'exempt';
   addPackage(OWN, undefined, { requires: { defaultRoleGrants: { member: ['demo.use'] } } } as Partial<PackageDefinition>);
   addPackage(OTHERS, { kind: 'user', userId: 'u2' });
   h.registry.set('@neuralis/brain-core', { id: '@neuralis/brain-core', name: 'Brain', access: { trust: 'native' }, requires: { accessFeature: 'files.read' } });
@@ -160,38 +162,36 @@ describe('the FRESH canManagePackages floor', () => {
     const answers = [
       await LIST(post(), params()),
       await TRUST(put({ trust: 'trusted' }), params(OWN)),
-      await BUILD(post(), params(OWN)),
       await ACCESS(put({ featureId: 'files.read' }), params(OWN)),
     ];
-    expect(answers.map((r) => r.status)).toEqual([403, 403, 403, 403]);
+    expect(answers.map((r) => r.status)).toEqual([403, 403, 403]);
     expect([h.trustWrites, h.featureWrites, h.audit, h.reloads].map((list) => list.length)).toEqual([0, 0, 0, 0]);
   });
 });
 
 describe('a package outside the caller\'s write reach answers like an absent one', () => {
-  it('trust, build and the access feature give the SAME 404 for another member\'s package and an unknown id', async () => {
+  it('trust and the access feature give the SAME 404 for another member\'s package and an unknown id', async () => {
     for (const target of [OTHERS, UNKNOWN]) {
       const answers = [
         await TRUST(put({ trust: 'trusted' }), params(target)),
-        await BUILD(post(), params(target)),
         await ACCESS(put({ featureId: 'files.read' }), params(target)),
       ];
-      expect(answers.map((r) => r.status)).toEqual([404, 404, 404]);
+      expect(answers.map((r) => r.status)).toEqual([404, 404]);
       const bodies = await Promise.all(answers.map((r) => r.json() as Promise<{ code?: string }>));
-      expect(bodies.map((b) => b.code)).toEqual(['package_not_found', 'package_not_found', 'package_not_found']);
+      expect(bodies.map((b) => b.code)).toEqual(['package_not_found', 'package_not_found']);
     }
     expect([h.trustWrites, h.featureWrites, h.audit].map((list) => list.length)).toEqual([0, 0, 0]);
   });
 
   it('a holder of files.writeOthers reaches another member\'s package (paired control)', async () => {
-    h.granted = ['packages.manage', 'files.writeOthers'];
+    h.granted = ['project.packages', 'files.writeOthers'];
     expect((await ACCESS(put({ featureId: 'files.read' }), params(OTHERS))).status).toBe(200);
     expect(h.featureWrites).toEqual([['p1', OTHERS, 'files.read']]);
   });
 
   it('a member\'s USER-scope DEVICE package stays out of reach for files.writeOthers and \'*\' — the same 404', async () => {
     addPackage(DEVICE, { kind: 'user', userId: 'u2' }, {}, 'device');
-    for (const granted of [['packages.manage', 'files.writeOthers'], ['*']]) {
+    for (const granted of [['project.packages', 'files.writeOthers'], ['*']]) {
       h.granted = granted;
       expect((await ACCESS(put({ featureId: 'files.read' }), params(DEVICE))).status, granted.join()).toBe(404);
     }
@@ -215,37 +215,138 @@ describe('trust', () => {
     expect((await TRUST(put({ trust: 'untrusted' }), params(OWN))).status).toBe(400);
     expect(h.trustWrites).toEqual([]);
   });
+
+  it('a confined package\'s stamped trust is locked like a native one', async () => {
+    h.records.get(OWN)!.definition.access = { trust: 'confined' };
+    const res = await TRUST(put({ trust: 'trusted' }), params(OWN));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual(expect.objectContaining({ code: 'native_trust_locked' }));
+    expect(h.trustWrites).toEqual([]);
+  });
 });
 
-describe('build', () => {
-  it('builds, reloads and answers the log', async () => {
-    const res = await BUILD(post(), params(OWN));
-    expect(res.status).toBe(200);
-    const body = await res.json() as { ok: boolean; logs: string[] };
-    expect(body.ok).toBe(true);
-    expect(h.reloads).toEqual([OWN]);
-    expect(h.audit[0]).toEqual(expect.objectContaining({ action: 'package.build', details: expect.objectContaining({ success: true, via: 'person' }) }));
+describe('a host code package installed for some users of the project', () => {
+  const BRAIN = '@neuralis/brain-core';
+  const rowFor = (userId: string) => (caller: { projectId: string; userId?: string }) => (caller.projectId === 'p1' && caller.userId === userId ? 'reaches' as const : 'hidden' as const);
+
+  it('is listed and its access feature set for the member its row names; the same caller elsewhere meets the unknown-id answer', async () => {
+    h.reach = rowFor('u1');
+    const listed = (await (await LIST(post(), params())).json()) as { packages: Array<{ id: string }> };
+    expect(listed.packages.map((row) => row.id)).toContain(BRAIN);
+    expect((await ACCESS(put({ featureId: 'files.read' }), params(BRAIN))).status).toBe(200);
+
+    h.reach = rowFor('u2');
+    const hiddenList = (await (await LIST(post(), params())).json()) as { packages: Array<{ id: string }> };
+    expect(hiddenList.packages.map((row) => row.id)).not.toContain(BRAIN);
+    const hidden = await ACCESS(put({ featureId: 'files.read' }), params(BRAIN));
+    const unknown = await ACCESS(put({ featureId: 'files.read' }), params(UNKNOWN));
+    expect(hidden.status).toBe(404);
+    expect((await hidden.json()).code).toBe((await unknown.json()).code);
+    expect(h.featureWrites).toEqual([['p1', BRAIN, 'files.read']]);
+  });
+});
+
+describe('app-call approvals', () => {
+  const CALL = { package: 'agent-core', methods: ['GET'], path: 'sessions' };
+  const GROWN = { package: 'admin', methods: ['GET'], path: 'dashboard' };
+
+  it('the trust click approves the list it was shown when the reloaded package still declares it, with its own audit row', async () => {
+    h.registry.get(OWN)!.app = { calls: [CALL] };
+    expect((await TRUST(put({ trust: 'trusted', calls: [CALL] }), params(OWN))).status).toBe(200);
+    expect(h.approvalWrites).toEqual([['p1', OWN, [CALL]]]);
+    expect(h.audit.map((a) => a.action)).toEqual(['package.trust.change', 'package.calls.approve']);
   });
 
-  it('names no host path when the build fails, and 400s with no source', async () => {
-    h.buildError = new Error('esbuild failed at /srv/projects/p1/_packages/demo/src/tools/a.ts');
-    const failed = await BUILD(post(), params(OWN));
-    expect(failed.status).toBe(500);
-    expect(JSON.stringify(await failed.json())).not.toContain('/srv/');
-    h.hasSource = false;
-    expect((await BUILD(post(), params(OWN))).status).toBe(400);
-  });
-
-  it('a server without the WASM compiler answers 409 toolchain-missing, naming extism-js — nothing built, nothing reloaded, no build audited', async () => {
-    h.toolchain = false;
-    h.buildError = new Error('must not run');
-    const res = await BUILD(post(), params(OWN));
+  it('a trust click with a stale list sets the trust, approves nothing and answers 409 calls_changed', async () => {
+    // The row showed [CALL]; the package grew before the click.
+    h.registry.get(OWN)!.app = { calls: [CALL, GROWN] };
+    const res = await TRUST(put({ trust: 'trusted', calls: [CALL] }), params(OWN));
     expect(res.status).toBe(409);
-    const body = await res.json() as { ok: boolean; logs: string[]; error: string };
-    expect(body).toEqual(expect.objectContaining({ ok: false, error: 'toolchain-missing' }));
-    expect(body.logs.join(' ')).toContain('extism-js');
-    expect(h.reloads).toEqual([]);
+    expect(await res.json()).toEqual(expect.objectContaining({ code: 'calls_changed' }));
+    expect(h.trustWrites).toEqual([['p1', OWN, 'trusted']]);
+    expect(h.approvalWrites).toEqual([]);
+    // No list in the body is the empty list: a package that declares calls is not approved by an absent field.
+    h.trustWrites = [];
+    expect((await TRUST(put({ trust: 'trusted' }), params(OWN))).status).toBe(409);
+    expect(h.approvalWrites).toEqual([]);
+    // A malformed list is refused before any write.
+    h.trustWrites = [];
+    expect((await TRUST(put({ trust: 'trusted', calls: [{ package: '@neuralis', methods: ['PUT'], path: 'admin/**' }] }), params(OWN))).status).toBe(400);
+    expect(h.trustWrites).toEqual([]);
+  });
+
+  it('setting untrusted approves nothing and clears the approvals the package had, so a later trust starts from none', async () => {
+    h.registry.get(OWN)!.app = { calls: [CALL] };
+    expect((await TRUST(put({ trust: 'untrusted' }), params(OWN))).status).toBe(200);
+    expect(h.approvalWrites).toEqual([['p1', OWN, null]]);
+    expect(h.audit.map((a) => a.action)).toEqual(['package.trust.change']);
+  });
+
+  it('PUT …/calls approves a trusted package\'s grown list when the shown pending entries are still the pending ones; untrusted and native are refused', async () => {
+    h.records.get(OWN)!.definition.access = { trust: 'trusted' };
+    h.registry.get(OWN)!.app = { calls: [CALL, GROWN] };
+    h.project.packageCallApprovals = { [OWN]: [CALL] };
+    const res = await CALLS(put({ calls: [GROWN] }), params(OWN));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, approved: [CALL, GROWN] });
+    expect(h.audit).toEqual([expect.objectContaining({ action: 'package.calls.approve', userId: 'u1', details: expect.objectContaining({ via: 'person' }) })]);
+    h.records.get(OWN)!.definition.access = { trust: 'untrusted' };
+    expect(await (await CALLS(put({ calls: [GROWN] }), params(OWN))).json()).toEqual(expect.objectContaining({ code: 'package_not_trusted' }));
+    h.records.get(OWN)!.definition.access = { trust: 'native' };
+    expect(await (await CALLS(put({ calls: [GROWN] }), params(OWN))).json()).toEqual(expect.objectContaining({ code: 'native_trust_locked' }));
+    expect(h.approvalWrites).toHaveLength(1);
+    // A package runner's row is approved per level by its own door (`hostedCallApprovals.test.ts`), never as a scanned record.
+    h.records.get(OWN)!.definition.access = { trust: 'confined' };
+    expect(await (await CALLS(put({ calls: [GROWN] }), params(OWN))).json()).toEqual(expect.objectContaining({ code: 'package_not_trusted' }));
+    expect(h.approvalWrites).toHaveLength(1);
+  });
+
+  it('PUT …/calls with a list that grew again between the listing and the click ⇒ 409 calls_changed, nothing approved', async () => {
+    const LATER = { package: 'brain-core', methods: ['POST'], path: 'files/*' };
+    h.records.get(OWN)!.definition.access = { trust: 'trusted' };
+    h.registry.get(OWN)!.app = { calls: [CALL, GROWN, LATER] };
+    h.project.packageCallApprovals = { [OWN]: [CALL] };
+    const res = await CALLS(put({ calls: [GROWN] }), params(OWN));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual(expect.objectContaining({ code: 'calls_changed' }));
+    expect(h.approvalWrites).toEqual([]);
     expect(h.audit).toEqual([]);
+  });
+
+  it('shares the trust PUT floor: 403 without the manage gate, 404 outside the write reach', async () => {
+    h.manager = false;
+    expect((await CALLS(put({ calls: [] }), params(OWN))).status).toBe(403);
+    h.manager = true;
+    expect((await CALLS(put({ calls: [] }), params(OTHERS))).status).toBe(404);
+    expect(h.approvalWrites).toEqual([]);
+  });
+
+  it('the list row of a trusted package names its pendingCalls — the declared entries not yet approved', async () => {
+    h.registry.get(OWN)!.access = { trust: 'trusted' };
+    h.registry.get(OWN)!.app = { calls: [CALL, GROWN] };
+    h.project.packageCallApprovals = { [OWN]: [CALL] };
+    const { packages } = await (await LIST(post(), params())).json() as { packages: Array<Record<string, unknown>> };
+    expect(packages[0].pendingCalls).toEqual([GROWN]);
+    // Control: a below-trusted row that declares nothing carries none.
+    h.registry.get(OWN)!.access = { trust: 'untrusted' };
+    delete h.registry.get(OWN)!.app;
+    const again = await (await LIST(post(), params())).json() as { packages: Array<Record<string, unknown>> };
+    expect(again.packages[0].pendingCalls).toBeUndefined();
+  });
+
+  it('below trusted the row shows the DECLARED list the load stripped, and the trust click stores exactly that list', async () => {
+    // The loader's view of an untrusted package: no calls on the definition, the declared ones on its status.
+    h.registry.get(OWN)!.access = { trust: 'untrusted' };
+    delete h.registry.get(OWN)!.app;
+    h.status.set(OWN, { status: 'loaded', declaredAppCalls: [CALL, GROWN] });
+    h.project.packageCallApprovals = { [OWN]: [CALL] };
+    const { packages } = await (await LIST(post(), params())).json() as { packages: Array<Record<string, unknown>> };
+    // Every declared entry, whatever a stale approval says: trusting approves the whole list.
+    expect(packages[0].pendingCalls).toEqual([CALL, GROWN]);
+    // The trusted reload carries the same list on the definition; the approval reads it.
+    h.registry.get(OWN)!.app = { calls: [CALL, GROWN] };
+    expect((await TRUST(put({ trust: 'trusted', calls: packages[0].pendingCalls }), params(OWN))).status).toBe(200);
+    expect(h.approvalWrites).toEqual([['p1', OWN, packages[0].pendingCalls]]);
   });
 });
 
@@ -277,19 +378,25 @@ describe('list', () => {
     expect(JSON.stringify(packages)).not.toContain('/srv/secret');
   });
 
-  it('a WASM package that needs a build says whether this server can build it — the SAME predicate the build refuses on', async () => {
-    h.registry.get(OWN)!.runtime = { type: 'wasm' } as PackageDefinition['runtime'];
-    h.status.set(OWN, { status: 'partial', reason: 'build-missing' });
-    const rowOf = async () => ((await (await LIST(post(), params())).json()) as { packages: Array<Record<string, unknown>> }).packages.find((p) => p.id === OWN)!;
-    expect((await rowOf()).build).toBe('ready');
-    h.toolchain = false;
-    expect((await rowOf()).build).toBe('toolchain-missing');
-    h.status.set(OWN, { status: 'loaded' });
-    expect((await rowOf()).build).toBeUndefined();
+  it('an installed package is the managed copy: slot native, its origin, never the source slot (no trust override offered); a source package stays source', async () => {
+    const INSTALLED = packageInstanceId({ kind: 'installed', name: 'math-proof', origin: 'github.com/anthropics/claude-plugins-official', projectId: 'p1', scope: { kind: 'project' } });
+    addPackage(INSTALLED, { kind: 'project' });
+    const SOURCE = packageInstanceId({ originUri: 'repo://tools', projectId: 'p1', scope: { kind: 'project' } });
+    addPackage(SOURCE, { kind: 'project' });
+    const { packages } = await (await LIST(post(), params())).json() as { packages: Array<Record<string, unknown>> };
+    expect(packages.find((p) => p.id === INSTALLED)).toEqual(expect.objectContaining({ slot: 'native', origin: 'github.com/anthropics/claude-plugins-official', trust: 'untrusted' }));
+    expect(packages.find((p) => p.id === SOURCE)).toEqual(expect.objectContaining({ slot: 'source', origin: 'repo://tools' }));
+  });
+
+  it('a package that ships code below native lists as partial untrusted-node and offers no build', async () => {
+    h.status.set(OWN, { status: 'partial', reason: 'untrusted-node' });
+    const row = ((await (await LIST(post(), params())).json()) as { packages: Array<Record<string, unknown>> }).packages.find((p) => p.id === OWN)!;
+    expect(row).toEqual(expect.objectContaining({ status: 'partial', partialReason: 'untrusted-node' }));
+    expect(row).not.toHaveProperty('build');
   });
 
   it('shows another member\'s package to a holder of files.readOthers (paired control)', async () => {
-    h.granted = ['packages.manage', 'files.readOthers'];
+    h.granted = ['project.packages', 'files.readOthers'];
     const { packages } = await (await LIST(post(), params())).json() as { packages: Array<{ id: string }> };
     expect(packages.map((p) => p.id)).toContain(OTHERS);
   });
@@ -299,13 +406,13 @@ describe('list', () => {
     const MINE = id('mydevice', { kind: 'user', userId: 'u1' });
     addPackage(MINE, { kind: 'user', userId: 'u1' }, {}, 'device');
     const ids = async () => ((await (await LIST(post(), params())).json()) as { packages: Array<{ id: string }> }).packages.map((p) => p.id);
-    for (const granted of [['packages.manage', 'files.readOthers'], ['*']]) {
+    for (const granted of [['project.packages', 'files.readOthers'], ['*']]) {
       h.granted = granted;
       const listed = await ids();
       expect(listed, granted.join()).toContain(OTHERS);
       expect(listed, granted.join()).not.toContain(DEVICE);
     }
-    h.granted = ['packages.manage'];
+    h.granted = ['project.packages'];
     expect(await ids(), 'owner').toContain(MINE);
   });
 });

@@ -90,6 +90,8 @@ export const UNTRACED_HOST_PATHS: readonly string[] = [
   'scripts/setup/envFile.mts',
   'scripts/setup/ownerCheck.mts',
   'scripts/upgrades',
+  // `setup --compose-only` writes it beside the compose file (the app service's seccomp profile).
+  'docker/seccomp-private-tmp.json',
 ];
 
 const RECONCILE = join(dirname(fileURLToPath(import.meta.url)), 'reconcile-runtime-externals.mjs');

@@ -7,12 +7,14 @@ import { join } from 'path';
 import { stat } from 'fs/promises';
 import { nowISO, projectIdFromName } from '@/lib/utils';
 import { BUILTIN_ROLE_PRIORITY } from '@neuralis/package-system/access';
+import type { PackageAppCall } from '@neuralis/package-system/contracts';
 import { isSafePathSegment, resolveProjectRoot } from '@neuralis/package-system/paths';
 import { initProjectDirectory } from '../projects/projectInit';
 import { validateProjectInvariants } from './projectInvariants';
 import {
   DEFAULT_ROLES,
   DEFAULT_SPEND_LIMITS,
+  type ProjectPackageEntry,
   type ProjectRecord,
   type RoleDefinition,
 } from './projectTypes';
@@ -58,11 +60,11 @@ const STORE_SLOT = Symbol.for('@neuralis/host:projectStore');
 /**
  * The role-grant revision every seeded record carries (`roleGrantVersion`) —
  * a per-record marker, raised only by an offline upgrade together with
- * `HOST_DATA_FORMATS.project` (`roleGrantFormatLockstep.test.ts`). 23 = every
- * stored role names its agent level and holds one feature id per right
- * (`features2`).
+ * `HOST_DATA_FORMATS.project` (`roleGrantFormatLockstep.test.ts`). 25 = the
+ * project's package right is stored as `project.packages` and the stored builtin
+ * admin, manager and member roles hold `user.packages` (`projectPackages`).
  */
-export const ROLE_GRANT_VERSION = 23;
+export const ROLE_GRANT_VERSION = 25;
 
 /**
  * A project-record signal, emitted after the write resolved, naming the users it
@@ -750,6 +752,69 @@ export async function setPackageTrust(
 }
 
 /**
+ * Replace the approved `app.calls[]` list of one package (`null` or `[]`
+ * removes it). Sibling of `setPackageTrust`, same narrow write.
+ */
+export async function setPackageCallApprovals(
+  projectId: string,
+  packageId: string,
+  approved: PackageAppCall[] | null,
+): Promise<ProjectRecord | null> {
+  return mutateProject(projectId, (project) => {
+    const next: Record<string, PackageAppCall[]> = { ...(project.packageCallApprovals ?? {}) };
+    if (!approved || approved.length === 0) delete next[packageId];
+    else next[packageId] = approved;
+    return {
+      ...project,
+      packageCallApprovals: Object.keys(next).length > 0 ? next : undefined,
+      updatedAt: nowISO(),
+    };
+  });
+}
+
+/** The entry shape `ProjectRecord.packages` admits: `{ package?, config? }`, `config` a plain object. */
+export function isProjectPackageEntry(value: unknown): value is ProjectPackageEntry {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  if (Object.keys(entry).some((key) => key !== 'package' && key !== 'config')) return false;
+  return entry.config === undefined || (typeof entry.config === 'object' && entry.config !== null && !Array.isArray(entry.config));
+}
+
+/**
+ * Set one config value of a package row (`rowId` = its stored instance id), or
+ * clear it (`null`). The value arrives validated against the declared type; an
+ * entry left with nothing goes, and so does an empty map.
+ */
+export async function setPackageRowConfig(projectId: string, rowId: string, key: string, value: unknown): Promise<ProjectRecord | null> {
+  return mutateProject(projectId, (project) => {
+    const packages: Record<string, ProjectPackageEntry> = { ...(project.packages ?? {}) };
+    const current = packages[rowId];
+    if (current !== undefined && !isProjectPackageEntry(current)) throw new Error(`The project record's packages entry ${rowId} is not { package?, config? }`);
+    const config = { ...(current?.config ?? {}) };
+    if (value === null) delete config[key];
+    else config[key] = value;
+    const entry: ProjectPackageEntry = { ...current, config };
+    if (Object.keys(config).length === 0) delete entry.config;
+    if (Object.keys(entry).length > 0) packages[rowId] = entry;
+    else delete packages[rowId];
+    return { ...project, packages: Object.keys(packages).length > 0 ? packages : undefined, updatedAt: nowISO() };
+  });
+}
+
+/** A removed package row's `packages` entry (its stored config) and its approved calls leave the record with it. */
+export async function dropPackageRow(projectId: string, rowId: string): Promise<void> {
+  await mutateProject(projectId, (project) => {
+    if (!project.packages?.[rowId] && !project.packageCallApprovals?.[rowId]) return undefined;
+    const packages = { ...project.packages };
+    const approvals = { ...project.packageCallApprovals };
+    delete packages[rowId];
+    delete approvals[rowId];
+    return { ...project, packages: Object.keys(packages).length > 0 ? packages : undefined,
+      packageCallApprovals: Object.keys(approvals).length > 0 ? approvals : undefined, updatedAt: nowISO() };
+  });
+}
+
+/**
  * R2b (scope-guarding-magpie) — set or clear the owner/admin base-access feature
  * OVERRIDE for a package within a project. `null` removes the override. Exact
  * sibling of `setPackageTrust`: narrower than `updateProject` to avoid
@@ -803,12 +868,15 @@ export async function removeDeletedPackageReferences(projectId: string, packageI
   await mutateProject(projectId, (project) => {
     const packageTrust = { ...project.packageTrust };
     const packageAccessFeature = { ...project.packageAccessFeature };
-    const hadMutable = packageId in packageTrust || packageId in packageAccessFeature;
+    const packageCallApprovals = { ...project.packageCallApprovals };
+    const hadMutable = packageId in packageTrust || packageId in packageAccessFeature || packageId in packageCallApprovals;
     delete packageTrust[packageId];
     delete packageAccessFeature[packageId];
+    delete packageCallApprovals[packageId];
     const patch = revokeGrantsPatch(project, packageId, revoke);
     if (!hadMutable && !patch) return undefined;
     return { ...project, ...(patch?.roles ? { roles: patch.roles } : {}),
-      appliedPackageGrants: patch?.appliedPackageGrants ?? project.appliedPackageGrants, packageGrantFeatures: patch?.packageGrantFeatures ?? project.packageGrantFeatures, packageTrust, packageAccessFeature, updatedAt: nowISO() };
+      appliedPackageGrants: patch?.appliedPackageGrants ?? project.appliedPackageGrants, packageGrantFeatures: patch?.packageGrantFeatures ?? project.packageGrantFeatures, packageTrust, packageAccessFeature,
+      packageCallApprovals: Object.keys(packageCallApprovals).length > 0 ? packageCallApprovals : undefined, updatedAt: nowISO() };
   });
 }

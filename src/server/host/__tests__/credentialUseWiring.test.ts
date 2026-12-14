@@ -10,7 +10,7 @@
  *   1. the package resolver (`ctx.credentials`) routes through gatedRead;
  *   2. the runtime boot credential resolver, shared by provider config readers;
  *   3. `mcpTokenStore.readScoped` (sidecar env/token reads never traverse
- *      the resolver);
+ *      the resolver) — built in `mcpTokenStore.ts` from bootstrap's gate;
  *   4. the exclusion set derives from BUILTIN packages only (native by
  *      source — an untrusted manifest's `category:'llm'` must never exempt).
  */
@@ -22,6 +22,7 @@ import type { PackageDefinition, RuntimeHealthReport } from '@neuralis/package-s
 import { getPackageDiagnosticsPort, type BootstrapPhase } from '../bootstrap';
 
 const SRC = readFileSync(join(__dirname, '../bootstrap.ts'), 'utf-8');
+const MCP_SRC = readFileSync(join(__dirname, '../mcpTokenStore.ts'), 'utf-8');
 
 describe('credential-use gate wiring (source-drift pins)', () => {
   it('wraps the package credential resolver', () => {
@@ -37,8 +38,15 @@ describe('credential-use gate wiring (source-drift pins)', () => {
   });
 
   it('wraps mcpTokenStore.readScoped (sidecar secrets count at grant time)', () => {
-    const readScoped = SRC.slice(SRC.indexOf('async readScoped('), SRC.indexOf('async writeScoped('));
+    expect(SRC).toContain('createMcpTokenStore({ store: getCredStore, gatedCredentialRead, onAuditEvent })');
+    const readScoped = MCP_SRC.slice(MCP_SRC.indexOf('async readScoped('), MCP_SRC.indexOf('async readScopedMany('));
     expect(readScoped).toContain('gatedCredentialRead(');
+  });
+
+  it('wraps mcpTokenStore.readScopedMany in ONE gated read, bookkeeping-only beside it', () => {
+    const many = MCP_SRC.slice(MCP_SRC.indexOf('async readScopedMany('), MCP_SRC.indexOf('async writeScoped('));
+    expect(many.match(/gatedCredentialRead\(/g)).toHaveLength(1);
+    expect(many).toContain('isMcpBookkeepingCredentialId(');
   });
 
   it('derives exclusions from the entire builtin list, including its runtime provider', () => {

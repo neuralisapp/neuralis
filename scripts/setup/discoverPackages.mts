@@ -16,18 +16,19 @@
  * Keying on a `packages/` directory instead would be wrong for everyone but
  * this monorepo — on every published channel those packages arrive from a
  * registry, and what an operator actually has is their OWN native package
- * registered with `neuralis:pkg add`.
+ * on a dependency line of the host manifest.
  *
  * A local-source spec (`file:`/`link:`) is classified on the SPEC, not on what
- * it resolves to — and that distinction is load-bearing. `pnpm neuralis:pkg add
- * --tarball` writes `file:/abs/x.tgz`, which is not a directory, so a
+ * it resolves to — and that distinction is load-bearing. A tarball line
+ * (`file:/abs/x.tgz`) is not a directory, so a
  * resolves-to-a-directory rule would drop it into `registryOnly` and hand it to
  * `update`, which would then replace a locally-vetted artifact with a registry
  * package installed at native trust — without the operator ever naming it.
  * So the partition has TWO classes — local source (`localSource`, a tarball
  * included: registry-shaped, but never updated) and registry — and a local
  * tarball is in neither tool's target set: sync cannot rebuild it, update must
- * never touch it; `pnpm neuralis:rebuild` installs it.
+ * never touch it, and the image build refuses it by name — such a package
+ * joins the host with `neuralis package install`.
  */
 
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';

@@ -13,9 +13,12 @@
  * button's dot) and arms a reconnect detector (the hub has no replay, so the
  * counts are re-read once when the connection comes BACK); the last release unsubscribes
  * one macrotask later, so a remounting holder re-holds without a re-read. No
- * poll. A frame carries numbers only
+ * poll. A frame carries numbers
  * (`{ projectId, unread: { total, byDock } }`), and it can name another of the
- * user's projects — that one updates the switcher's per-row number.
+ * user's projects — that one updates the switcher's per-row number. A frame
+ * for a new row whose type opens on arrival carries that row's id too
+ * (`open: { id }`, never its `nav`): when it is THIS feed's project, the row is
+ * read back through the gated list (`limit: 5`) and opened as a click opens it.
  *
  * Every read is a PRIMITIVE selector (`useSyncExternalStore`), so a frame
  * re-renders exactly the badge whose number moved. The badge is one colour,
@@ -27,8 +30,26 @@ import { createReconnectDetector } from '@neuralis/package-system/client';
 import { getHubConnected, subscribeHub } from '../realtime/eventHub';
 import type { PackageEventTone } from '@neuralis/package-system/contracts';
 import { packageDockKey } from '../shell/dockOrder';
+import { useWorkspaceStore } from '../store/workspaceStore';
+import { getWidgetDefinition } from '../widgets/registry';
 
 export type UnreadCounts = { total: number; byDock: Record<string, number> };
+
+/**
+ * A new row asked to open on arrival: read it back through the gated list
+ * route (the frame never carries its `nav`) and open it as a click does. A
+ * row this reader's list does not hold, or one that names another package's
+ * widget, opens nothing.
+ */
+export async function openArrivedRow(projectId: string, id: string): Promise<boolean> {
+  try {
+    const { rows } = await fetchNotifications(projectId, { limit: 5 });
+    const row = rows.find((r) => r.id === id);
+    return row ? openNotificationRow(row) : false;
+  } catch {
+    return false;
+  }
+}
 
 /** Where a row opens — a widget of the publishing package, with a state the host never interprets. */
 export type NotificationNav = { widgetType: string; initialState?: Record<string, unknown> };
@@ -193,11 +214,13 @@ export function retainNotifications(projectId: string): () => void {
       channel: 'notifications',
       onEvent: (name, payload) => {
         if (name !== 'counts' || !payload || typeof payload !== 'object') return;
-        const frame = payload as { projectId?: unknown; unread?: unknown };
+        const frame = payload as { projectId?: unknown; unread?: unknown; open?: unknown };
         if (typeof frame.projectId !== 'string' || !isCounts(frame.unread)) return;
         // A frame may name another of the user's projects: its number feeds
         // the switcher (no dock of it is mounted).
         applyUnreadCounts(frame.projectId, frame.unread, true);
+        const open = frame.open as { id?: unknown } | undefined;
+        if (frame.projectId === projectId && open && typeof open.id === 'string') void openArrivedRow(projectId, open.id);
       },
       onConnChange: reconnect.onConnChange,
     });
@@ -434,4 +457,29 @@ export function _resetNotificationsClient(): void {
   state = { counts: {}, byProject: {}, arrivals: {}, inboxRequest: 0, inboxRequestView: 'all' };
   projectCountsAt = Number.NEGATIVE_INFINITY;
   projectCountsInFlight = null;
+}
+
+/**
+ * Open what a row points at: its `nav` names a widget and an initial state the
+ * host passes through uninterpreted (`openWidget`, which merges into an open
+ * singleton) — but only a widget of the row's OWN package; a row whose nav
+ * names another package's widget opens nothing. Opens beside the selected
+ * agent, or the project's first. Returns whether something opened.
+ */
+export function openNotificationRow(row: Pick<NotificationRow, 'packageId' | 'nav'>): boolean {
+  const nav = row.nav;
+  if (!nav) return false;
+  const definition = getWidgetDefinition(nav.widgetType);
+  if (!definition || definition.packageId !== row.packageId) return false;
+  const store = useWorkspaceStore.getState();
+  const agentId = store.session.agentId ?? store.agents.ids[0] ?? null;
+  if (!agentId) return false;
+  if (agentId !== store.session.agentId) store.selectAgent(agentId);
+  store.openWidget({
+    agentId,
+    type: nav.widgetType,
+    title: definition.title,
+    initialState: navInitialState(nav),
+  });
+  return true;
 }

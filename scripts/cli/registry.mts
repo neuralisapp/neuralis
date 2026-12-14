@@ -151,7 +151,6 @@ export const OPS_COMMANDS: readonly CommandModule[] = [
   verb('update', 'Move this install to a published release line (the `neuralis` client updates itself first)', 'neuralis update [<package>] [--version <x> | --manifest <https url|file>] [--apply] [--json]', () => import('../update.mts'), { onImage: 'oneshot' }),
   verb('upgrade', 'Raise the stored data formats a release needs (app stopped)', 'neuralis upgrade [--dry-run | --apply]', () => import('../upgrade.mts'), { onImage: 'compose' }),
   verb('mount', 'Expose a host folder to the container', 'neuralis mount <add|list|remove> …', () => import('../mount.mts'), { onImage: 'oneshot' }),
-  verb('pkg', 'Build a package into the host image (then rebuild) — `neuralis package` installs one while the host runs', 'neuralis pkg <list|add|remove> …', () => import('../pkg.mts'), { onImage: 'refuse' }),
   verb('user', 'Recover a locked-out account', 'neuralis user <list|enable|reset-password> [<email>]', () => import('../user.mts'), { onImage: 'compose' }),
   verb('checkpoint', 'List or restore control-plane checkpoints', 'neuralis checkpoint <list | restore <id>>', () => import('../checkpoint.mts'), { onImage: (argv) => (argv[0] === 'restore' ? 'compose' : 'oneshot') }),
   verb('backup', 'Back up the whole install', 'neuralis backup [--out <dir>] [--include-volume <name>] | backup list', () => import('../backup.mts'), { onImage: 'oneshot', homeParent: true }),
@@ -207,7 +206,7 @@ function imageRefusal(name: string): CliExit {
     return new CliExit(1, '"convert" does not run on an image-only install folder', ['It runs the published image as it is: there is nothing to convert.']);
   }
   return new CliExit(1, `"${name}" does not run on an image-only install folder`, [
-    'It runs the published image as it is: there is no package list to build, sync or register packages into.',
+    'It runs the published image as it is: there is no image to burn packages into and no package to sync.',
     'A package joins this kind of install while it runs: `neuralis package install <name>` (the Neuralis client), applied at the next restart.',
     'Restart on the image: `docker compose up -d -V` in the folder · move to another release: `neuralis update --apply`.',
   ]);
@@ -282,11 +281,11 @@ export function composeRunArgs(stack: { project: string; app: string }, name: st
 
 /**
  * The `-v` pairs an `upgrade` run of the app service needs beyond the stack's
- * own binds: the server's broker secret (`<home>/host-broker`, read-only) and
- * the WHOLE device folder (`<home>/device` — its per-host identities live
- * below it, and `source-device-v1` writes the server's device identity
- * there). The running app never binds either: they are the device's
- * credentials, so only this one-shot run sees them.
+ * own binds: the server's broker secret (`<home>/host-broker`, read-only), the
+ * WHOLE device folder (`<home>/device` — its per-host identities live below
+ * it, and `source-device-v1` writes the server's device identity there) and
+ * the build folder (`<home>/build`, read-only — `private-scopes-to-config-v1`
+ * reads the private-scope record there). The running app binds none of them.
  *
  * An app-service run happens only from the one-shot container of an
  * image-only folder: `home` is the data home as that container sees it, the
@@ -294,7 +293,8 @@ export function composeRunArgs(stack: { project: string; app: string }, name: st
  * container, or without that variable, nothing is bound. A folder that is not
  * there is not bound — Docker would create it root-owned — except `device`,
  * made here (0700, as this user) when the broker secret exists, so the
- * identity the upgrade writes lands on the host.
+ * identity the upgrade writes lands on the host, and `build`, made here when
+ * absent, so the run sees an empty folder ("no record") instead of none.
  */
 export function upgradeDeviceBinds(env: Readonly<Record<string, string | undefined>>, home: string): string[] {
   const hostHome = env.NEURALIS_HOST_HOME;
@@ -304,6 +304,8 @@ export function upgradeDeviceBinds(env: Readonly<Record<string, string | undefin
   if (broker) binds.push('-v', `${hostHome}/host-broker:/.neuralis/host-broker:ro`);
   if (broker && !existsSync(join(home, 'device'))) mkdirSync(join(home, 'device'), { recursive: true, mode: 0o700 });
   if (existsSync(join(home, 'device'))) binds.push('-v', `${hostHome}/device:/.neuralis/device`);
+  mkdirSync(join(home, 'build'), { recursive: true });
+  binds.push('-v', `${hostHome}/build:/.neuralis/build:ro`);
   return binds;
 }
 
@@ -323,8 +325,8 @@ async function composeRun(name: string, argv: readonly string[], ctx: CliContext
  * Verbs a release moved out of this command line. Dispatching one answers where
  * the work lives now — text only: nothing is loaded, nothing is spawned.
  */
-export const MOVED_VERBS: Readonly<Record<string, readonly string[]>> = {
-  'host-broker': [
+export const MOVED_VERBS: Readonly<Record<string, { headline: string; detail: readonly string[] }>> = {
+  'host-broker': { headline: 'moved to `neuralis device` (@neuralis/cli)', detail: [
     'Every machine the app reaches — this server too — is a paired device now, run by the separate client.',
     'On that machine, as the user whose files and shell the app should reach (Node.js 22.22 or newer — a',
     'server that runs only Docker installs it first; the device runs on the machine, never in a container):',
@@ -332,7 +334,15 @@ export const MOVED_VERBS: Readonly<Record<string, readonly string[]>> = {
     '  neuralis device pair      sign in once in the browser (the server: skip it after `upgrade --apply`)',
     '  neuralis device install   the login service; `--unconfined` on a machine one person uses',
     '  neuralis device status    neuralis device grant <dir> [--write] [--host <url>]    neuralis device run',
-  ],
+  ] },
+  pkg: { headline: 'is gone: every package installs with `neuralis package install` (@neuralis/cli)', detail: [
+    'One command installs a package from npm, a .tgz, a folder, a public git repository or an archive URL;',
+    'a person who holds platform.packages.approve approves it, and the host restarts itself:',
+    '  neuralis package install <name[@version] | ./pkg.tgz | /folder | github:owner/repo>',
+    '  neuralis package list    neuralis package update <name>    neuralis package remove <name>',
+    '`neuralis rebuild` then burns every pinned package of that record into this machine\'s image; a folder',
+    'package stays a development copy that `neuralis package update <name>` refreshes.',
+  ] },
 };
 
 /**
@@ -427,7 +437,8 @@ export async function dispatch(argv: string[], ctx: CliContext): Promise<number>
       return 0;
     }
     if (Object.hasOwn(MOVED_VERBS, name)) {
-      throw new CliExit(1, `"${name}" moved to \`neuralis device\` (@neuralis/cli)`, MOVED_VERBS[name]!);
+      const moved = MOVED_VERBS[name]!;
+      throw new CliExit(1, `"${name}" ${moved.headline}`, moved.detail);
     }
     if ((CLIENT_VERBS as readonly string[]).includes(name)) {
       throw new CliExit(1, `"${name}" is a command of the Neuralis client, not of this install folder`, ['Install it once: `npm install -g @neuralis/cli` — then `neuralis ' + name + ' …` works from anywhere, and the operator commands keep working from here.']);

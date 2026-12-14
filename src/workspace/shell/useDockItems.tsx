@@ -204,9 +204,10 @@ export function usePrimaryDockItems(edge: DockEdge, hasLabels: boolean, pinned: 
       };
     };
 
-    // Group package items by trust tier (native / trusted / untrusted)
-    // so we can render a separator between each group.
-    const trustOrder: PackageTrust[] = ['native', 'trusted', 'untrusted'];
+    // Group package items by trust tier (native / confined / trusted /
+    // untrusted) so we can render a separator between each group; a scoped
+    // code package (`confined`, its badge still native) sits right after native.
+    const trustOrder: PackageTrust[] = ['native', 'confined', 'trusted', 'untrusted'];
     const trustRank = (t: PackageTrust | undefined): number => {
       const idx = trustOrder.indexOf(t ?? 'untrusted');
       return idx === -1 ? trustOrder.length : idx;
