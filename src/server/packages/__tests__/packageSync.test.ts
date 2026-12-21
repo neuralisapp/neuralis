@@ -34,7 +34,7 @@ const h = vi.hoisted(() => ({
   core: null as unknown,
   onLog: null as null | ((msg: string, meta?: Record<string, unknown>) => void),
   /** The source-roots provider's change subscribers, its listing calls, and a gate that holds a listing. */
-  listeners: new Set<(projectId: string, touched?: { source: string; folder: number }) => void>(),
+  listeners: new Set<(projectId: string, touched?: { source: string; folder?: number }) => void>(),
   listCalls: [] as string[],
   gate: null as Promise<void> | null,
   /** More source rows per project (a `packages` row, a switched-off source), and projects whose listing throws. */
@@ -42,6 +42,8 @@ const h = vi.hoisted(() => ({
   /** Projects listed WITHOUT the default `packages` source row (a 0.4.2 home before its upgrade step). */
   noDropRow: new Set<string>(),
   failing: new Set<string>(),
+  /** A listing held per project until its promise settles. */
+  holds: new Map<string, Promise<void>>(),
   /** The native feature set `getNativeFeatures()` answers, and the audit rows written. */
   nativeFeatures: [] as string[],
   audits: [] as Array<Record<string, unknown>>,
@@ -95,12 +97,12 @@ vi.mock('../../projects/access', async (importOriginal) => ({
 import { PackageRegistry } from '@neuralis/package-system';
 import type { PackageDefinition, RuntimeLoaderPort, RuntimePackageStatus } from '@neuralis/package-system/contracts';
 import { getFsWatchHub } from '@neuralis/package-system/data';
-import { ensureProjectPackagesLoaded, resetProjectPackageActivation, resolveProjectPackageInstance, listAllActivatedPackages } from '../projectPackages';
+import { ensureProjectPackagesLoaded, onInstalledPackagesChanged, resetProjectPackageActivation, resolveProjectPackageInstance, listAllActivatedPackages } from '../projectPackages';
 import { rescanProjectPackages } from '../rescanProjectPackages';
 import { getPackageRuntimeManager } from '../PackageRuntimeManager';
 import { getProjectPackageScanner, getScannerForDir, ProjectPackageScanner, readPackageFolderManifests } from '../ProjectPackageScanner';
 import { toResolvedRecord } from '../packageRecords';
-import { packageInstanceId } from '@neuralis/package-system/contracts';
+import { packageInstanceId, type InstallRecord } from '@neuralis/package-system/contracts';
 
 const packageInstanceIdFor = (originUri: string, pid: string): string => packageInstanceId({ originUri, projectId: pid, scope: { kind: 'project' } });
 
@@ -227,6 +229,8 @@ function projectId(dir: string, pid: string): string {
 beforeAll(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'neuralis-package-sync-'));
   h.projectsRoot = path.join(tmp, 'projects');
+  // The installed roots read the install record of THIS home, never the live one.
+  vi.stubEnv('NEURALIS_HOME', path.join(tmp, 'home'));
   const registry = new PackageRegistry();
   loader = new FakeLoader();
   h.core = {
@@ -242,6 +246,7 @@ beforeAll(async () => {
             h.listCalls.push(pid);
             const src = h.sources.get(pid);
             if (h.gate) await h.gate;
+            await h.holds.get(pid);
             if (h.failing.has(pid)) throw new Error('source configs unreadable');
             const extra = h.extraRows.get(pid) ?? [];
             // Every project's `packages` source stores `_packages/` as its one folder (an extra row replaces it).
@@ -258,7 +263,7 @@ beforeAll(async () => {
               ...extra,
             ];
           },
-          subscribePackageSourceRoots: (listener: (projectId: string, touched?: { source: string; folder: number }) => void) => {
+          subscribePackageSourceRoots: (listener: (projectId: string, touched?: { source: string; folder?: number }) => void) => {
             h.listeners.add(listener);
             return () => { h.listeners.delete(listener); };
           },
@@ -268,10 +273,13 @@ beforeAll(async () => {
   };
 });
 
-/** What brain-core does after a source-config commit for `pid`. */
-function sourceChanged(pid: string): void {
-  for (const listener of h.listeners) listener(pid);
+/** What brain-core does after a source-config commit for `pid` (`source`: the source it names). */
+function sourceChanged(pid: string, source?: string): void {
+  for (const listener of h.listeners) listener(pid, source === undefined ? undefined : { source });
 }
+
+/** An installer row of `projectId`'s project scope, or a platform row (null), as the lane hands it on. */
+const installRow = (projectId: string | null): Pick<InstallRecord, 'scope' | 'for'> => ({ scope: projectId === null ? { level: 'platform' } : { level: 'project', projectId } });
 
 async function until(predicate: () => boolean, ms = 3000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -910,3 +918,193 @@ async function editName(pkgDir: string, name: string): Promise<void> {
   m.neuralis.name = name;
   await fs.writeFile(pj, JSON.stringify(m));
 }
+
+describe('an installed-package change answers once every project its rows reach loaded it', () => {
+  it('a project row reloads its own project only (paired: the other activated project logs no reload); a platform row is awaited in every activated project; a project never reached has nothing to wait for', async () => {
+    const [own, other] = ['installer-own', 'installer-other'];
+    await ensureProjectPackagesLoaded(own);
+    await ensureProjectPackagesLoaded(other);
+    const ownSrc = path.join(tmp, 'mounts', 'testpackages-installer-own');
+    const otherSrc = path.join(tmp, 'mounts', 'testpackages-installer-other');
+    await writePkg(path.join(ownSrc, 'own-pkg'), 'own-pkg');
+    await writePkg(path.join(otherSrc, 'other-pkg'), 'other-pkg');
+    h.sources.set(own, { dir: ownSrc, scope: { kind: 'project' } });
+    h.sources.set(other, { dir: otherSrc, scope: { kind: 'project' } });
+    const reloads = (pid: string): number => h.log.filter((e) => e.msg.endsWith('Installed packages reloaded') && e.meta?.projectId === pid).length;
+    const before = { own: reloads(own), other: reloads(other), listed: h.listCalls.filter((p) => p === other).length };
+    await expect(onInstalledPackagesChanged([installRow(own)])).resolves.toEqual([]);
+    expect(loader.isLoaded(packageInstanceIdFor('testpackages://own-pkg', own))).toBe(true);
+    expect(reloads(own)).toBe(before.own + 1);
+    // Not reached: no reload, no listing, nothing loaded there.
+    expect(reloads(other)).toBe(before.other);
+    expect(h.listCalls.filter((p) => p === other).length).toBe(before.listed);
+    expect(loader.isLoaded(packageInstanceIdFor('testpackages://other-pkg', other))).toBe(false);
+    // A platform row: the promise settles only when the held project has loaded it too.
+    let release = (): void => undefined;
+    h.holds.set(other, new Promise<void>((resolve) => { release = resolve; }));
+    let settled = false;
+    const wide = onInstalledPackagesChanged([installRow(null)]).then((failed) => { settled = true; return failed; });
+    try {
+      await until(() => h.listCalls.filter((p) => p === other).length > before.listed);
+      expect(settled).toBe(false);
+    } finally {
+      release();
+      h.holds.delete(other);
+    }
+    await expect(wide).resolves.toEqual([]);
+    expect(loader.isLoaded(packageInstanceIdFor('testpackages://other-pkg', other))).toBe(true);
+    await expect(onInstalledPackagesChanged([installRow('installer-never-activated')])).resolves.toEqual([]);
+  });
+
+  it('a project still activating is reloaded once its activation ends (its list was read before the row); a failed reload is answered by project, the others load', async () => {
+    const [pending, steady] = ['installer-pending', 'installer-steady'];
+    await ensureProjectPackagesLoaded(steady);
+    const src = path.join(tmp, 'mounts', 'testpackages-installer-pending');
+    await writePkg(path.join(src, 'late-pkg'), 'late-pkg');
+    let release = (): void => undefined;
+    h.holds.set(pending, new Promise<void>((resolve) => { release = resolve; }));
+    const activating = ensureProjectPackagesLoaded(pending);
+    await until(() => h.listCalls.includes(pending));
+    // The row lands after the activation read its (empty) list.
+    h.sources.set(pending, { dir: src, scope: { kind: 'project' } });
+    const changed = onInstalledPackagesChanged([installRow(pending)]);
+    release();
+    h.holds.delete(pending);
+    await activating;
+    await expect(changed).resolves.toEqual([]);
+    expect(loader.isLoaded(packageInstanceIdFor('testpackages://late-pkg', pending))).toBe(true);
+    // One project's sync throws: it is named, and the approval still answers.
+    const sync = getPackageRuntimeManager().syncProjectPackagesToRuntime.bind(getPackageRuntimeManager());
+    const spy = vi.spyOn(getPackageRuntimeManager(), 'syncProjectPackagesToRuntime').mockImplementation((projectId, ...rest) => projectId === steady ? Promise.reject(new Error('loader gone')) : sync(projectId, ...rest));
+    try {
+      await expect(onInstalledPackagesChanged([installRow(null)])).resolves.toEqual([steady]);
+      expect(h.log.some((e) => e.msg.endsWith('Installed package reload failed') && e.meta?.projectId === steady)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('an installer change reads only the roots diff: a detected root is never re-read there (paired: the source path re-reads it); an added root loads, a moved root reloads, a dropped root unloads, an unchanged list still syncs once', async () => {
+    const pid = 'installer-narrow';
+    const det = path.join(tmp, 'mounts', 'installer-narrow-det');
+    await fs.mkdir(path.join(det, '.claude', 'skills', 'one'), { recursive: true });
+    await fs.writeFile(path.join(det, '.claude', 'skills', 'one', 'SKILL.md'), '---\nname: one\ndescription: one\n---\nBody.\n');
+    h.extraRows.set(pid, [{
+      slug: 'det', uriRoot: 'det://', containerRoot: det, scope: { kind: 'project' }, plane: 'local', packageFolders: [], enabled: true, kind: 'host',
+      detected: { roots: [{ path: '.claude', contributions: 'markdown-only', nested: [], marker: 'marker-dot-dir' }], maxMarkdownBytes: 1_000_000, excludeGlobs: [] },
+    }]);
+    await ensureProjectPackagesLoaded(pid);
+    expect(loader.isLoaded(packageInstanceIdFor('det://.claude', pid))).toBe(true);
+    const detectedDir = path.join(det, '.claude');
+    const scanned = vi.spyOn(ProjectPackageScanner.prototype, 'scan');
+    const syncs = vi.spyOn(getPackageRuntimeManager(), 'syncProjectPackagesToRuntime');
+    const detectedScans = (): number => scanned.mock.contexts.filter((c) => (c as ProjectPackageScanner).packagesDir === detectedDir).length;
+    const pkgId = packageInstanceIdFor('testpackages://inst', pid);
+    const description = (): unknown => loader.getStatus(pkgId)?.definition.description;
+    try {
+      // Added: the new root is scanned and loaded when the call returns; the detected root is not read.
+      const v1 = path.join(tmp, 'mounts', 'installer-narrow-v1');
+      await writePkg(path.join(v1, 'inst'), 'inst', { description: 'v1' });
+      h.sources.set(pid, { dir: v1, scope: { kind: 'project' } });
+      await onInstalledPackagesChanged([installRow(pid)]);
+      expect(description()).toBe('v1');
+      // Moved (an update stores its tree in a new folder): the new root reloads the same instance.
+      const v2 = path.join(tmp, 'mounts', 'installer-narrow-v2');
+      await writePkg(path.join(v2, 'inst'), 'inst', { description: 'v2' });
+      h.sources.set(pid, { dir: v2, scope: { kind: 'project' } });
+      await onInstalledPackagesChanged([installRow(pid)]);
+      expect(description()).toBe('v2');
+      // Unchanged list (a `for` change keeps the store folder): one sync, no scan.
+      const ownSyncs = (): number => syncs.mock.calls.filter(([projectId]) => projectId === pid).length;
+      const before = { scans: scanned.mock.calls.length, syncs: ownSyncs() };
+      await onInstalledPackagesChanged([installRow(pid)]);
+      // Only this project's roots are counted: other tests' watchers may still be settling on the shared prototype.
+      expect(scanned.mock.contexts.slice(before.scans).map((c) => (c as ProjectPackageScanner).packagesDir).filter((dir) => dir.includes('installer-narrow'))).toEqual([]);
+      expect(ownSyncs()).toBe(before.syncs + 1);
+      // Dropped: unloaded when the call returns.
+      h.sources.delete(pid);
+      await onInstalledPackagesChanged([installRow(pid)]);
+      expect(loader.isLoaded(pkgId)).toBe(false);
+      expect(detectedScans()).toBe(0);
+      expect(h.log.filter((e) => e.msg.endsWith('Installed packages reloaded') && e.meta?.projectId === pid).map((e) => Object.keys(e.meta ?? {}).sort())[0])
+        .toEqual(expect.arrayContaining(['changed', 'roots_ms', 'installed_ms', 'sources_ms', 'sync_ms', 'total_ms', 'wait_ms']));
+
+      // Paired control: the source path still re-reads the detected root — its own source's signal, or one naming none.
+      const listed = h.listCalls.length;
+      sourceChanged(pid, 'elsewhere');
+      await until(() => h.log.some((e) => e.msg.endsWith('Package roots re-read') && e.meta?.projectId === pid && e.meta?.source === 'elsewhere'));
+      expect(h.listCalls.length).toBeGreaterThan(listed);
+      expect(detectedScans()).toBe(0);
+      sourceChanged(pid, 'det');
+      // The re-read logs after its scan ends: wait for the line, not for the scan to start.
+      await until(() => h.log.some((e) => e.msg.endsWith('Package roots re-read') && e.meta?.source === 'det'));
+      expect(detectedScans()).toBeGreaterThan(0);
+      expect(h.log.find((e) => e.msg.endsWith('Package roots re-read') && e.meta?.source === 'det')?.meta).toEqual(expect.objectContaining({ projectId: pid, rescanned: 1, roots_ms: expect.any(Number), rescan_ms: expect.any(Number), sync_ms: expect.any(Number) }));
+      const once = detectedScans();
+      sourceChanged(pid);
+      await until(() => detectedScans() > once);
+    } finally {
+      scanned.mockRestore();
+      syncs.mockRestore();
+      h.extraRows.delete(pid);
+    }
+  });
+
+  it('a source signal re-reads that source\'s detected roots only — never another source\'s, never an installed root', async () => {
+    const pid = 'signal-narrow';
+    const home = path.join(tmp, 'home');
+    // An installed declarative root of this project, in the test home's own record.
+    const leaf = 'local/inst-root/1.0.0';
+    const tree = path.join(home, 'packages', 'cache', ...leaf.split('/'));
+    await fs.mkdir(path.join(tree, 'skills', 'inst'), { recursive: true });
+    await fs.writeFile(path.join(tree, 'skills', 'inst', 'SKILL.md'), '---\nname: inst\ndescription: inst\n---\nBody.\n');
+    const { packageContentHashOf } = await import('../install/runtimeIntegrity');
+    const { originOfSource, serializeInstallRecordFile } = await import('@neuralis/package-system/contracts');
+    const { installRecordPath, resolveNeuralisHome } = await import('@neuralis/package-system/paths');
+    const { noteInstallRecordChanged } = await import('../installedRoots');
+    const source = { source: 'path' as const, path: '/srv/inst-root' };
+    const origin = originOfSource(source);
+    if (!origin.ok) throw new Error(origin.message);
+    const row = { name: 'inst-root', kind: 'declarative' as const, scope: { level: 'project' as const, projectId: pid }, source, origin: origin.origin, dir: `${origin.origin}/inst-root/1.0.0`, contentHash: await packageContentHashOf(tree), state: 'installed' as const, approvedAt: '2026-12-17T00:00:00.000Z', approvedBy: 'u1' };
+    expect(resolveNeuralisHome().home).toBe(home);
+    const placed = path.join(home, 'packages', 'cache', ...row.dir.split('/'));
+    if (placed !== tree) { await fs.mkdir(path.dirname(placed), { recursive: true }); await fs.rename(tree, placed); }
+    const serialized = serializeInstallRecordFile({ version: 1, packages: [row] } as never, new Set());
+    if (!serialized.ok) throw new Error(JSON.stringify(serialized.problems));
+    await fs.mkdir(path.dirname(installRecordPath(resolveNeuralisHome().appRoot)), { recursive: true });
+    await fs.writeFile(installRecordPath(resolveNeuralisHome().appRoot), serialized.text!);
+    noteInstallRecordChanged();
+    // Two detected sources.
+    const roots = { a: path.join(tmp, 'mounts', 'signal-a'), b: path.join(tmp, 'mounts', 'signal-b') };
+    for (const dir of Object.values(roots)) {
+      await fs.mkdir(path.join(dir, '.claude', 'skills', 'one'), { recursive: true });
+      await fs.writeFile(path.join(dir, '.claude', 'skills', 'one', 'SKILL.md'), '---\nname: one\ndescription: one\n---\nBody.\n');
+    }
+    const detectedRow = (slug: string, dir: string) => ({
+      slug, uriRoot: `${slug}://`, containerRoot: dir, scope: { kind: 'project' }, plane: 'local', packageFolders: [], enabled: true, kind: 'host',
+      detected: { roots: [{ path: '.claude', contributions: 'markdown-only', nested: [], marker: 'marker-dot-dir' }], maxMarkdownBytes: 1_000_000, excludeGlobs: [] },
+    });
+    h.extraRows.set(pid, [detectedRow('sa', roots.a), detectedRow('sb', roots.b)]);
+    try {
+      await ensureProjectPackagesLoaded(pid);
+      expect(listAllActivatedPackages(pid).some((p) => p.packageId.startsWith('inst-root@'))).toBe(true);
+      const scanned = vi.spyOn(ProjectPackageScanner.prototype, 'scan');
+      const scansOf = (dir: string): number => scanned.mock.contexts.filter((c) => (c as ProjectPackageScanner).packagesDir === dir).length;
+      try {
+        sourceChanged(pid, 'sa');
+        await until(() => h.log.some((e) => e.msg.endsWith('Package roots re-read') && e.meta?.projectId === pid && e.meta?.source === 'sa'));
+        expect([scansOf(path.join(roots.a, '.claude')), scansOf(path.join(roots.b, '.claude')), scansOf(placed)]).toEqual([1, 0, 0]);
+        // No slug: every detected root of every source — still never the installed one.
+        sourceChanged(pid);
+        await until(() => scansOf(path.join(roots.b, '.claude')) > 0);
+        expect(scansOf(placed)).toBe(0);
+      } finally {
+        scanned.mockRestore();
+      }
+    } finally {
+      h.extraRows.delete(pid);
+      await fs.rm(installRecordPath(resolveNeuralisHome().appRoot), { force: true });
+      noteInstallRecordChanged();
+    }
+  });
+});

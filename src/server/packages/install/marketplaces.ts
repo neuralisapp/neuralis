@@ -41,7 +41,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { httpLink, installScopeKey, parseInstallSource, sourceRepositoryLink } from '@neuralis/package-system/contracts';
 import type { InstallMarketplace, InstallRecordFile, ParsedInstallText, InstallScope, InstallScopeLevel, InstallSource, InviteLinkProvenance, MarketplaceEntryView, MarketplaceRow, MarketplaceRowView, MarketplaceSource, PlatformPackagesPort, PlatformPackageUriReader, SessionContext } from '@neuralis/package-system/contracts';
-import { MARKETPLACE_FILES, marketplaceNameVerdict, pickMarketplaceFile, readMarketplace, type Marketplace, type MarketplaceBase, type MarketplaceEntry } from '@neuralis/package-system/source';
+import { followRename, MARKETPLACE_FILES, marketplaceNameVerdict, pickMarketplaceFile, readMarketplace, type Marketplace, type MarketplaceBase, type MarketplaceEntry } from '@neuralis/package-system/source';
 import { runtimePackagesRoot } from '@neuralis/package-system/paths';
 import { productionFetchBytes, type FetchedSource, type GivenSource, type SourceFetcherDeps } from './fetchSource';
 import type { InstallAuthorize } from './pendingScope';
@@ -79,7 +79,8 @@ export type MarketplacesDeps = {
 };
 
 /** An install ask's source: the parsed one, or a catalogue entry's with the row's `marketplace` field (`notice`: it fell back to the recorded source). */
-export type AskedSource = { source: InstallSource; marketplace?: InstallMarketplace; notice?: string };
+/** `renamed`: the installed name an update was asked by, which the catalogue's `renames` lead to the entry asked from. */
+export type AskedSource = { source: InstallSource; marketplace?: InstallMarketplace; notice?: string; renamed?: { from: string } };
 type CataloguePort = Pick<PlatformPackagesPort, 'marketplaceAdd' | 'marketplaceList' | 'marketplaceShow' | 'marketplaceUpdate' | 'marketplaceRemove'>;
 
 const sha256 = (bytes: Uint8Array | string): string => createHash('sha256').update(bytes).digest('hex');
@@ -387,7 +388,10 @@ export function createMarketplaces(deps: MarketplacesDeps) {
      * field — or the refusal, by name (an unknown catalogue never reaches npm).
      * The declarative row an update replaces: a catalogue no longer in the list
      * updates from that row's recorded source (`notice` says so), one whose
-     * entry points elsewhere is refused.
+     * entry points elsewhere is refused. A name the catalogue no longer lists
+     * follows its `renames`: an installed row updates from the entry the chain
+     * leads to (`renamed`); a fresh install, a removed name and a chain that
+     * does not resolve are refused, by name.
      */
     async askedSource(caller: SessionContext, level: InstallScopeLevel | undefined, parsed: ParsedInstallText, checkScope: () => Promise<unknown>): Promise<AskedSource | undefined> {
       if (!parsed.ok) return undefined;
@@ -403,13 +407,33 @@ export function createMarketplaces(deps: MarketplacesDeps) {
         }
         throw deps.refuse(404, 'no_marketplace', `no marketplace ${ref.marketplace} — add it with neuralis package marketplace add <owner/repo or address>, or write npm:${ref.plugin}${/^[a-z]/.test(ref.marketplace) ? `@${ref.marketplace}` : ''} for the npm package`);
       }
-      const entry = (await catalogueOf(row)).entries.find((e) => e.name === ref.plugin);
-      if (!entry) throw deps.refuse(404, 'no_entry', `${row.name} lists no ${ref.plugin} — see its entries: neuralis package marketplace show ${row.name}`);
-      if (!entry.installable || !entry.source) throw deps.refuse(422, 'not_installable', `${ref.plugin}@${row.name} does not install here: ${(entry.refused ?? 'its catalogue does not offer it for installation').replace(/\.$/, '')}.`);
-      if (prior?.marketplace?.name === row.name && !sameRepository(prior.source, entry.source)) {
-        throw deps.refuse(409, 'catalogue_moved', `${ref.plugin}@${row.name} now points at another source than the one installed — remove the package and install it again to change where it comes from.`);
+      const catalogue = await catalogueOf(row);
+      let entry = catalogue.entries.find((e) => e.name === ref.plugin);
+      let renamed: { from: string; notice: string } | undefined;
+      if (!entry) {
+        const rename = followRename(catalogue, ref.plugin);
+        if (rename === null) throw deps.refuse(404, 'no_entry', `${row.name} lists no ${ref.plugin} — see its entries: neuralis package marketplace show ${row.name}`);
+        if ('removed' in rename) {
+          const gone = `"${ref.plugin}" was removed from ${row.name} (its renames map says so)`;
+          throw deps.refuse(404, 'removed', prior ? `${gone} — remove it: neuralis package remove ${ref.plugin} --scope ${target.level}` : `${gone}, and nothing of that name is installed here — there is nothing to install.`);
+        }
+        if ('broken' in rename) throw deps.refuse(409, 'renames_broken', `${row.name}'s renames map does not resolve for ${ref.plugin} (${rename.broken}).`);
+        // The map migrates what is installed; it never makes the old name an alias for a fresh install.
+        if (prior?.marketplace?.name !== row.name) throw deps.refuse(404, 'renamed', `${row.name} lists no ${ref.plugin}; it is now ${rename.to} — neuralis package install ${rename.to}@${row.name}`);
+        entry = catalogue.entries.find((e) => e.name === rename.to)!;
+        renamed = { from: ref.plugin, notice: `"${ref.plugin}" is now "${rename.to}" in ${row.name} — updated from that entry` };
       }
-      return { source: entry.source, marketplace: { name: row.name, entry: entry.overlay } };
+      if (!entry.installable || !entry.source) throw deps.refuse(422, 'not_installable', `${entry.name}@${row.name} does not install here: ${(entry.refused ?? 'its catalogue does not offer it for installation').replace(/\.$/, '')}.`);
+      if (prior?.marketplace?.name === row.name && !sameRepository(prior.source, entry.source)) {
+        // A rename may move the plugin's folder (the vendor's own example does); the repository stays pinned.
+        if (!renamed) throw deps.refuse(409, 'catalogue_moved', `${entry.name}@${row.name} now points at another source than the one installed — remove the package and install it again to change where it comes from.`);
+        const base = baseOf(row, storedFolder(row));
+        if (!sameRepositoryRoot(prior.source, entry.source) && !(insideBase(prior.source, base) && insideBase(entry.source, base))) {
+          throw deps.refuse(409, 'catalogue_moved', `${renamed.from} was renamed to ${entry.name} and moved to another repository — remove ${renamed.from} and install ${entry.name}.`);
+        }
+        renamed.notice = `${renamed.notice}, now at ${sourceShown(entry.source)}`;
+      }
+      return { source: entry.source, marketplace: { name: row.name, entry: entry.overlay }, ...(renamed ? { notice: renamed.notice, renamed: { from: renamed.from } } : {}) };
     },
   };
 }
@@ -428,6 +452,42 @@ export function sameRepository(a: InstallSource, b: InstallSource): boolean {
   };
   const strip = (s: string): string => s.replace(/\/\/$/, '');
   return strip(where(a)) === strip(where(b)) || (a.source === 'github' && b.source === 'github' && a.repo.toLowerCase() === b.repo.toLowerCase());
+}
+
+/** (pure) The repository a git source lives in, its folder inside it aside; none for any other kind. */
+function repositoryRootOf(s: InstallSource): string | undefined {
+  if (s.source === 'github') return `https://github.com/${s.repo}.git`.toLowerCase();
+  if (s.source === 'url' || s.source === 'git-subdir') return `${s.url.toLowerCase().replace(/\.git$/, '')}.git`;
+  return undefined;
+}
+
+/** (pure) Two git sources in one repository, whatever folder each names. */
+function sameRepositoryRoot(a: InstallSource, b: InstallSource): boolean {
+  const root = repositoryRootOf(a);
+  return root !== undefined && root === repositoryRootOf(b);
+}
+
+/** (pure) A source that resolves inside a catalogue's own folder (where its relative entries land). */
+function insideBase(s: InstallSource, base: MarketplaceBase): boolean {
+  const under = (child: string, parent: string): boolean => {
+    const p = parent.replace(/[\\/]+$/, '');
+    return child === p || child.startsWith(`${p}/`);
+  };
+  if (base.kind === 'git') return sameRepositoryRoot(s, base.source);
+  if (base.kind === 'path') return s.source === 'path' && under(s.path, base.path);
+  if (base.kind === 'uri') return s.source === 'uri' && under(s.uri, base.uri);
+  return false;
+}
+
+/** (pure) Where a source points, as one line a notice can name. */
+function sourceShown(s: InstallSource): string {
+  if (s.source === 'git-subdir') return `${s.url} (${s.path})`;
+  if (s.source === 'github') return `github:${s.repo}`;
+  if (s.source === 'url' || s.source === 'archive') return s.url;
+  if (s.source === 'npm') return `npm:${s.package}`;
+  if (s.source === 'path') return s.path;
+  if (s.source === 'uri') return s.uri;
+  return s.source;
 }
 
 export type MarketplacesLane = ReturnType<typeof createMarketplaces>;

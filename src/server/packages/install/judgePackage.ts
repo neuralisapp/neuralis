@@ -7,8 +7,9 @@
  * (`platformPackages.ts`) hands in the closures it owns; nothing here holds
  * state or writes the record.
  *
- * Cost: `judge` = two `tar` reads, one manifest parse, one record read, one
- * sha512 of the tarball, the allow-list file; `resolveDependencies` = one
+ * Cost: `judge` = two `tar` reads, one manifest parse and one manifest
+ * validation (in memory, no file read), one record read, one sha512 of the
+ * tarball, the allow-list file; `resolveDependencies` = one
  * `npm install --package-lock-only` child, in a host-written folder, when the
  * package has dependencies;
  * `provenanceOf` = one `npm view`.
@@ -16,7 +17,7 @@
 
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { findBuiltinSetConflicts, refuseConfinedTrustClaim } from '@neuralis/package-system';
+import { findBuiltinSetConflicts, refuseConfinedTrustClaim, validateContribution, validateManifest } from '@neuralis/package-system';
 import { INSTALL_NAME_PATTERN, providedFeatureIds } from '@neuralis/package-system/contracts';
 import type { InstallPin, InstallRecord, InstallRecordFile, InstallSource, InstallState, PackageDefinition, PlatformPackageSummary } from '@neuralis/package-system/contracts';
 import { packageAllowListPath, packageHookModulePath } from '@neuralis/package-system/paths';
@@ -58,6 +59,28 @@ export type NpmPackManifest = DepManifest & {
   peerDependenciesMeta?: Record<string, { optional?: boolean }>;
 };
 
+/** Reads a tarball's member list and one member's text (`null` when unreadable). */
+export type TarballReader = { entries: (tgz: string) => string[] | null; text: (tgz: string, member: string) => string | null };
+
+/** A packed tarball's members, its top folder and that folder's `package.json`; `null` when any of them is unreadable. */
+export function tarballManifest(tar: TarballReader, tgz: string): { entries: string[]; top: string; manifest: NpmPackManifest } | null {
+  const entries = tar.entries(tgz);
+  const top = entries?.[0]?.split('/')[0];
+  const text = top ? tar.text(tgz, `${top}/package.json`) : null;
+  if (!entries || !top || !text) return null;
+  try {
+    const manifest = JSON.parse(text) as unknown;
+    return typeof manifest === 'object' && manifest !== null && !Array.isArray(manifest) ? { entries, top, manifest: manifest as NpmPackManifest } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The surfaces a manifest block ships, by name: `"<kind> <id>"`, sorted. */
+export function surfaceNamesOf(block: Partial<PackageDefinition> | undefined): string[] {
+  return (block?.app?.surfaces ?? []).map((s) => `${s.kind} ${s.id}`).sort();
+}
+
 /** The install transaction's own pieces the judgement reads through. */
 export type PackageJudgeDeps = {
   appRoot: string;
@@ -70,7 +93,7 @@ export type PackageJudgeDeps = {
   registryUrl: () => string;
   timeoutMs: () => number;
   log: (message: string, meta: Record<string, unknown>) => void;
-  tar: { entries: (tgz: string) => string[] | null; text: (tgz: string, member: string) => string | null };
+  tar: TarballReader;
   readRecord: () => Promise<InstallRecordFile>;
   codeRows: (file: InstallRecordFile) => Map<string, InstallRecord>;
   /** The store folder of every code row of the record (each one package's own tree). */
@@ -86,7 +109,7 @@ export function createPackageJudge(deps: PackageJudgeDeps): {
   refuseUnlisted: (name: string) => Promise<void>;
   provenanceOf: (npm: NpmRunner, registry: string, cwd: string, id: string, version: string) => Promise<'attested' | 'none'>;
   sharedNames: (candidateId: string, candidatePeers: readonly string[]) => Promise<Set<string>>;
-  judge: (tgz: string, source: InstallSource, pin: PlatformPackageSummary['pin']) => Promise<{ summary: JudgedSummary; manifest: NpmPackManifest }>;
+  judge: (tgz: string, source: InstallSource, pin: PlatformPackageSummary['pin'], opts?: { runner?: boolean }) => Promise<{ summary: JudgedSummary; manifest: NpmPackManifest }>;
   resolveDependencies: (dir: string, manifest: NpmPackManifest, summary: JudgedSummary) => Promise<Pick<PlatformPackageSummary, 'dependencies' | 'installScripts'>>;
 } {
   const { tar, readRecord, codeRows, codeTrees, installedManifest, requireNpm, readJson, writeJson } = deps;
@@ -152,17 +175,10 @@ export function createPackageJudge(deps: PackageJudgeDeps): {
   };
 
   /** Judge a staged tarball and build what the approval screen shows. Throws on every refusal. */
-  const judge = async (tgz: string, source: InstallSource, pin: PlatformPackageSummary['pin']): Promise<{ summary: JudgedSummary; manifest: NpmPackManifest }> => {
-    const entries = tar.entries(tgz);
-    const top = entries?.[0]?.split('/')[0];
-    const text = top ? tar.text(tgz, `${top}/package.json`) : null;
-    let manifest: NpmPackManifest | null = null;
-    try {
-      manifest = text ? (JSON.parse(text) as NpmPackManifest) : null;
-    } catch {
-      manifest = null;
-    }
-    if (!entries || !top || !manifest) throw deps.refuse(422, 'not_a_package', 'The package holds no readable package.json.');
+  const judge = async (tgz: string, source: InstallSource, pin: PlatformPackageSummary['pin'], opts?: { runner?: boolean }): Promise<{ summary: JudgedSummary; manifest: NpmPackManifest }> => {
+    const read = tarballManifest(tar, tgz);
+    if (!read) throw deps.refuse(422, 'not_a_package', 'The package holds no readable package.json.');
+    const { entries, top, manifest } = read;
     const id = typeof manifest.name === 'string' ? manifest.name : '';
     const version = typeof manifest.version === 'string' ? manifest.version : '';
     if (!INSTALL_NAME_PATTERN.test(id) || id.length > 214 || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)) throw deps.refuse(422, 'not_a_package', 'The package.json names no valid "name" and "version".');
@@ -173,6 +189,12 @@ export function createPackageJudge(deps: PackageJudgeDeps): {
     // The RAW manifest, before any stamp: `confined` is the host's to assign.
     const claim = refuseConfinedTrustClaim(manifest.neuralis);
     if (claim) throw deps.refuse(422, 'trust_claimed', claim);
+    // The approval's validator reads the manifest first, as the runtime stamps it: a block it would refuse is refused at the ask.
+    const block = manifest.neuralis as Partial<PackageDefinition>;
+    const manifestErrors = validateManifest({ ...block, id, name: id, access: { ...block.access, trust: 'native' } } as PackageDefinition).errors;
+    // Its app surfaces too (the whole contribution pass refuses a runner row's `app.calls` its child keeps); a runner row's dock opens only its own widget.
+    manifestErrors.push(...validateContribution({ id, name: id, access: { trust: 'native' }, app: { surfaces: block.app?.surfaces } } as PackageDefinition, { runnerRow: opts?.runner === true }).errors);
+    if (manifestErrors.length > 0) throw deps.refuse(422, 'refused_by_validator', `The runtime would refuse ${id}: ${manifestErrors.slice(0, 5).join('; ')}`);
     const unbound = unboundHookModules(id, manifest.neuralis as Partial<PackageDefinition>, tar.text(tgz, `${top}/hooks.json`));
     if (unbound.length > 0) throw deps.refuse(422, 'hook_module_unbound', `${id} declares a callback hook whose module binds to no file of its own (${unbound.join(', ')}); write it as ./<file> or ${id}/<file>.`);
     const record = await readRecord();
@@ -182,7 +204,6 @@ export function createPackageJudge(deps: PackageJudgeDeps): {
       throw deps.refuse(409, 'shipped_with_host', `${id} is part of this host's own installation; that copy is the one that loads.`);
     }
     await refuseUnlisted(id);
-    const block = manifest.neuralis as Partial<PackageDefinition>;
     const peers = Object.keys(manifest.peerDependencies ?? {}).sort();
     const own = Object.keys(manifest.dependencies ?? {}).sort();
     if (own.includes(id)) {

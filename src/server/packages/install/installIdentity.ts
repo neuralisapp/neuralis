@@ -33,7 +33,7 @@
  * folder) and `removeStoreFolder` (one `rm`, one `rmdir` per emptied parent).
  */
 
-import { cp, mkdir, readdir, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { installRowReaches, isDeclarativeInstallName, originOfRow, packageInstanceId, sameSourceDescriptor } from '@neuralis/package-system/contracts';
 import { frontmatterText, parseFrontmatter, readForeignRoot } from '@neuralis/package-system/source';
@@ -252,25 +252,46 @@ type InstanceAt = { name: string; origin: string; scope: InstallScope; for?: Ins
 
 const isDir = (path: string): Promise<boolean> => stat(path).then((s) => s.isDirectory(), () => false);
 
-/** The data folders that exist for the instance `name@origin` loads as, in every project its scope reaches (`zone` relative to the project's `data/`). */
-export async function existingDataFolders(projectsRoot: string, install: InstanceAt): Promise<Array<{ projectId: string; zone: string; path: string }>> {
+/** The running id of the instance `name@origin` in every project its scope reaches, and the data folder it owns there (`zone` relative to the project's `data/`). */
+export async function instancesOf(projectsRoot: string, install: InstanceAt): Promise<Array<{ projectId: string; id: string; zone: string; path: string }>> {
   const { name, origin, scope } = install;
   const projects = scope.level === 'platform'
     ? (await readdir(projectsRoot).catch(() => [] as string[])).filter((p) => installRowReaches({ scope, ...(install.for ? { for: install.for } : {}) }, { projectId: p })).sort()
     : [scope.projectId];
-  const found: Array<{ projectId: string; zone: string; path: string }> = [];
+  const found: Array<{ projectId: string; id: string; zone: string; path: string }> = [];
   for (const projectId of projects) {
-    let zone: string;
-    let path: string;
     try {
-      zone = sanitizePackageId(packageInstanceId({ kind: 'installed', name, origin, projectId, scope: instanceScopeOf(scope) }));
-      path = join(resolveProjectDataRoot(projectsRoot, projectId), zone);
+      const id = packageInstanceId({ kind: 'installed', name, origin, projectId, scope: instanceScopeOf(scope) });
+      const zone = sanitizePackageId(id);
+      found.push({ projectId, id, zone: zone.split('\\').join('/'), path: join(resolveProjectDataRoot(projectsRoot, projectId), zone) });
     } catch {
       continue; // not a project id (a stray entry of the projects folder)
     }
-    if (await isDir(path)) found.push({ projectId, zone: zone.split('\\').join('/'), path });
   }
   return found;
+}
+
+/** The data folders that exist for the instance `name@origin` loads as, in every project its scope reaches. */
+export async function existingDataFolders(projectsRoot: string, install: InstanceAt): Promise<Array<{ projectId: string; zone: string; path: string }>> {
+  const found: Array<{ projectId: string; zone: string; path: string }> = [];
+  for (const { projectId, zone, path } of await instancesOf(projectsRoot, install)) if (await isDir(path)) found.push({ projectId, zone, path });
+  return found;
+}
+
+/**
+ * A renamed row's data folders move with it: each project's folder of the
+ * old instance becomes the new instance's (one `rename`). A project whose new
+ * folder already exists, or whose move fails, keeps its folder where it was —
+ * named in the answer; the rest move.
+ */
+export async function moveDataFolders(projectsRoot: string, from: InstanceAt, to: InstanceAt): Promise<string[]> {
+  const kept: string[] = [];
+  const targets = new Map((await instancesOf(projectsRoot, to)).map((t) => [t.projectId, t.path]));
+  for (const { projectId, path } of await existingDataFolders(projectsRoot, from)) {
+    const target = targets.get(projectId);
+    if (!target || await isDir(target) || !(await rename(path, target).then(() => true, () => false))) kept.push(projectId);
+  }
+  return kept;
 }
 
 /** The file a removal writes into each data folder it leaves: the host's own trace that an install of the name held the folder. */

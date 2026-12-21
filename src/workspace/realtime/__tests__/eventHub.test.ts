@@ -5,7 +5,7 @@
  * thrown on, so a server that grows a channel first cannot break an older tab.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { _resetEventHub, subscribeHub, subscribeProjectRecordChanges } from '../eventHub';
+import { _resetEventHub, subscribeAgentChanges, subscribeHub, subscribeProjectRecordChanges } from '../eventHub';
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -140,6 +140,37 @@ describe('subscribeProjectRecordChanges — the workspace project feed', () => {
     const onChange = vi.fn();
     const stop = subscribeProjectRecordChanges({ projectId: 'p1', onChange });
     FakeEventSource.instances[0]!.frame('project', 'record_changed', { projectId: 'p1' });
+    stop();
+    vi.advanceTimersByTime(1_000);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+describe('subscribeAgentChanges — the workspace agent feed', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('a team of three agents (three frames) is ONE re-read after the debounce; a project frame is not an agent change', () => {
+    const onChange = vi.fn();
+    subscribeAgentChanges({ projectId: 'p1', onChange });
+    const es = FakeEventSource.instances[0]!;
+    es.onopen?.();
+    es.frame('project', 'record_changed', { projectId: 'p1' });
+    for (let i = 0; i < 3; i += 1) es.frame('agents', 'changed', { projectId: 'p1' });
+    vi.advanceTimersByTime(249);
+    expect(onChange).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    es.frame('agents', 'changed', { projectId: 'p1' });
+    vi.advanceTimersByTime(250);
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it('unsubscribe cancels a pending debounced re-read', () => {
+    const onChange = vi.fn();
+    const stop = subscribeAgentChanges({ projectId: 'p1', onChange });
+    FakeEventSource.instances[0]!.frame('agents', 'changed', { projectId: 'p1' });
     stop();
     vi.advanceTimersByTime(1_000);
     expect(onChange).not.toHaveBeenCalled();

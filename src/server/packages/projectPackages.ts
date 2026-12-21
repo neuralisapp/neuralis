@@ -9,7 +9,7 @@
  * scanner watches the disk: the source's sync watch signals a change.
  */
 
-import { isPackageFolderPath, packageInstanceId, parsePackageInstanceId } from '@neuralis/package-system/contracts';
+import { installRowReaches, isPackageFolderPath, packageInstanceId, parsePackageInstanceId } from '@neuralis/package-system/contracts';
 import { excludingPackageReader, localPackageReader } from '@neuralis/package-system/data';
 import { packageFileUri } from '@neuralis/package-system/access';
 import { join } from 'node:path';
@@ -23,7 +23,7 @@ import { reservedInstallNames } from './install/installIdentity';
 import { BUILTIN_PACKAGE_IDS } from '../host/builtinSlots';
 import { getProjectById } from '../store/ProjectStore';
 import { getRuntime } from '../host/bootstrap';
-import type { InstalledPackageInfo, MarketplaceEntryOverlay, PackageReader, PackageRootTwinCode, SourcePlane, SourceScope, PackageSourceRoot, PackageSourceRoots } from '@neuralis/package-system/contracts';
+import type { InstallRecord, InstalledPackageInfo, MarketplaceEntryOverlay, PackageReader, PackageRootTwinCode, SourcePlane, SourceScope, PackageSourceRoot, PackageSourceRoots } from '@neuralis/package-system/contracts';
 
 type Logger = ReturnType<ReturnType<typeof getLogger>['child']>;
 
@@ -219,29 +219,40 @@ async function releaseDropped(projectId: string, previous: readonly ScannerEntry
 const rootKey = (root: Pick<FlaggedRoot, 'source' | 'folder' | 'dir' | 'ownerScope' | 'plane' | 'uriRoot' | 'reader' | 'detected'>): string =>
   JSON.stringify([root.source, root.folder ?? null, root.dir, root.ownerScope, root.plane, root.uriRoot, root.reader?.id ?? 'local', root.detected === true]);
 
+/** Where one re-derive spent its time (filled as it runs): its turn behind the project's previous one, the roots listing and diff (`installed_ms`: the installed trees' verdicts, `sources_ms`: the sources' listing), the added roots' scan. */
+type RederiveTimes = { wait_ms?: number; roots_ms?: number; installed_ms?: number; sources_ms?: number; rescan_ms?: number; added?: number; dropped?: number };
+
 /**
  * Re-derive an activated project's package roots and apply only the
  * difference: a new root is scanned and listened to, a removed or switched-off
  * one loses this project's listener. An unchanged set touches no disk beyond the one listing and the
  * listed folders' mtimes. Returns whether the scanner list changed; the caller syncs.
+ * `fresh`: every installed tree is hashed again (the rescan).
  */
-function rederiveFlaggedRoots(projectId: string, logger: Logger): Promise<boolean> {
+function rederiveFlaggedRoots(projectId: string, logger: Logger, times?: RederiveTimes, fresh = false): Promise<boolean> {
   const state = activationState();
+  const started = performance.now();
+  const since = (from: number): number => Math.round(performance.now() - from);
   // The previous run's own caller receives its rejection; this one only waits its turn.
   const turn = (state.rederiving.get(projectId) ?? Promise.resolve(false)).then(() => undefined, () => undefined);
   const run = turn.then(async () => {
+    if (times) times.wait_ms = since(started);
+    const listed = performance.now();
     const current = state.scanners.get(projectId);
     if (!current) return false;
-    const desired = await listPackageRoots(projectId, logger);
+    const desired = await listPackageRoots(projectId, logger, times, fresh);
     if (desired === null) return false; // an unreadable inventory never drops a loaded source
     await refreshDisabledRows(projectId, desired.disabled);
     const held = new Map(current.map((e) => [rootKey({ ...e, dir: e.scanner.packagesDir, reader: e.scanner.reader, ...(e.scanner.rootOnly ? { detected: true as const } : {}) }), e]));
     const wanted = new Map(desired.roots.map((root) => [rootKey(root), root]));
+    if (times) times.roots_ms = since(listed);
     if (held.size === wanted.size && [...wanted.keys()].every((key) => held.has(key))) return false;
     const next: ScannerEntry[] = [...wanted].map(([key, root]) => held.get(key) ?? entryFor(projectId, root, logger));
     const added = next.filter((e) => !current.includes(e));
     state.scanners.set(projectId, next);
+    const scanned = performance.now();
     await Promise.all(added.map((e) => e.scanner.scan()));
+    if (times) { times.rescan_ms = since(scanned); times.added = added.length; times.dropped = current.filter((e) => !next.includes(e)).length; }
     for (const entry of added) listenEntry(projectId, entry, logger);
     await releaseDropped(projectId, current, next);
     logger.info('Package roots re-derived', { projectId, added: added.length, dropped: current.filter((e) => !next.includes(e)).length });
@@ -257,17 +268,19 @@ function rederiveFlaggedRoots(projectId: string, logger: Logger): Promise<boolea
  * A source signal for `projectId`. Only an activated or activating project is
  * reconciled (a later first activation reads the fresh list); an activating
  * one is awaited first, so a commit landing mid-activation is applied on top
- * of the list the activation read. `touched` names one stored package folder
- * whose files changed: only its scanner re-reads, then ONE sync (`rescan_ms`
- * is that re-read).
+ * of the list the activation read. `touched` with a `folder` names one stored
+ * package folder whose files changed: only its scanner re-reads, then ONE sync
+ * (`rescan_ms` is that re-read); without one it names the source whose roots
+ * or config moved (`rederiveRoots`).
  */
-function onSourceRootsChanged(projectId: string, logger: Logger, touched?: { source: string; folder: number }): void {
+function onSourceRootsChanged(projectId: string, logger: Logger, touched?: { source: string; folder?: number }): void {
   const state = activationState();
   if (!state.activated.has(projectId) && !state.pending.has(projectId)) return;
-  if (touched) {
+  const folder = touched?.folder;
+  if (touched && folder !== undefined) {
     void (async () => {
       await ensureProjectPackagesLoaded(projectId);
-      const entries = (state.scanners.get(projectId) ?? []).filter((e) => e.source === touched.source && e.folder === touched.folder);
+      const entries = (state.scanners.get(projectId) ?? []).filter((e) => e.source === touched.source && e.folder === folder);
       if (entries.length === 0) return;
       const started = performance.now();
       await Promise.all(entries.map((e) => e.scanner.scan()));
@@ -277,20 +290,33 @@ function onSourceRootsChanged(projectId: string, logger: Logger, touched?: { sou
     })().catch((err) => logger.warn('Folder-triggered package sync failed', { projectId, error: String(err) }));
     return;
   }
-  state.disabledManifests.delete(projectId);
-  void (async () => {
-    await ensureProjectPackagesLoaded(projectId);
-    const changed = await rederiveFlaggedRoots(projectId, logger);
-    // A layout change inside a detected root arrives as a roots change.
-    const detected = (state.scanners.get(projectId) ?? []).filter((e) => e.scanner.rootOnly);
-    await Promise.all(detected.map((e) => e.scanner.scan()));
-    if (changed || detected.length > 0) {
-      await syncFromScanners(projectId, state.scanners.get(projectId) ?? [], logger);
-    }
-  })().catch((err) => logger.warn('Source-triggered package sync failed', { projectId, error: String(err) }));
+  void rederiveRoots(projectId, logger, touched?.source).catch((err) => logger.warn('Source-triggered package sync failed', { projectId, error: String(err) }));
 }
 
-/** The installer changed a declarative row: every activated project re-derives its roots, as a source change does. */
+/**
+ * A roots change for an activated or activating project: re-derive the flagged roots, re-read the detected roots of
+ * `source` (every source's when none is named), and sync when either moved. An installed root is never re-read here:
+ * its folder is immutable per content hash, and an install change arrives on the installer path. One info line names
+ * where the time went.
+ */
+async function rederiveRoots(projectId: string, logger: Logger, source?: string): Promise<void> {
+  const state = activationState();
+  const started = performance.now();
+  state.disabledManifests.delete(projectId);
+  await ensureProjectPackagesLoaded(projectId);
+  const changed = await rederiveFlaggedRoots(projectId, logger);
+  const rooted = performance.now();
+  // A layout change inside a detected root arrives as a roots change.
+  const detected = (state.scanners.get(projectId) ?? []).filter((e) => e.scanner.rootOnly && !e.installed && (source === undefined || e.source === source));
+  await Promise.all(detected.map((e) => e.scanner.scan()));
+  const scanned = performance.now();
+  if (changed || detected.length > 0) {
+    await syncFromScanners(projectId, state.scanners.get(projectId) ?? [], logger);
+  }
+  const since = (from: number, to = performance.now()): number => Math.round(to - from);
+  logger.info('Package roots re-read', { projectId, source: source ?? null, rescanned: detected.length, roots_ms: since(started, rooted), rescan_ms: since(rooted, scanned), sync_ms: since(scanned) });
+}
+
 /** What the engine holds of the installed roots: the activated projects, and `<projectId> <name>@<origin>` for each installed root a scanner loaded a package from. */
 export function heldInstalledRoots(): { activated: string[]; held: Set<string> } {
   const state = activationState();
@@ -302,9 +328,45 @@ export function heldInstalledRoots(): { activated: string[]; held: Set<string> }
   return { activated: [...state.activated].filter((projectId) => state.scanners.has(projectId)), held };
 }
 
-export function onInstalledPackagesChanged(): void {
+/**
+ * An installer row changed for an activated project: the roots diff (an added
+ * root is scanned there, a dropped one released) and ONE sync — the sync also
+ * applies what a row changes without moving its root (its `for` audience keeps
+ * the store folder). No other root is re-read: an installed root's folder is
+ * immutable per content hash, and a source's own layout change arrives on the
+ * source path. One info line names where the time went.
+ */
+async function reloadInstalledRoots(projectId: string, logger: Logger): Promise<void> {
+  const started = performance.now();
+  const times: RederiveTimes = {};
+  await ensureProjectPackagesLoaded(projectId);
+  const changed = await rederiveFlaggedRoots(projectId, logger, times);
+  const synced = performance.now();
+  await syncFromScanners(projectId, activationState().scanners.get(projectId) ?? [], logger);
+  const syncMs = Math.round(performance.now() - synced);
+  logger.info('Installed packages reloaded', { projectId, changed, ...times, sync_ms: syncMs, total_ms: Math.round(performance.now() - started) });
+}
+
+/**
+ * The installer changed declarative rows (`rows`: the row before and the row
+ * after — a removal names only the one before): each activated or activating
+ * project one of them reaches (`installRowReaches`) reloads its installed roots
+ * (`reloadInstalledRoots`), all at once, and the promise settles when every one
+ * has. It answers the projects whose reload failed; a project the rows do not
+ * reach is not touched, and one not activated loads them when it is.
+ */
+export async function onInstalledPackagesChanged(rows: ReadonlyArray<Pick<InstallRecord, 'scope' | 'for'>>): Promise<string[]> {
   const logger = getLogger().child('project-packages');
-  for (const projectId of activationState().activated) onSourceRootsChanged(projectId, logger);
+  const state = activationState();
+  const reached = [...new Set([...state.activated, ...state.pending.keys()])].filter((projectId) => rows.some((row) => installRowReaches(row, { projectId })));
+  const settled = await Promise.allSettled(reached.map((projectId) => reloadInstalledRoots(projectId, logger)));
+  const failed: string[] = [];
+  settled.forEach((outcome, i) => {
+    if (outcome.status === 'fulfilled') return;
+    failed.push(reached[i]!);
+    logger.warn('Installed package reload failed', { projectId: reached[i], error: String(outcome.reason) });
+  });
+  return failed;
 }
 
 /** Arm the provider's change subscription once per runtime, at its first use. */
@@ -410,13 +472,17 @@ export function selectDisabledPackageFolders(roots: PackageSourceRoot[]): Disabl
  * the `packages` source's package folder like any other. No source-roots
  * service (a host without a source provider) loads no project package. An
  * enumeration failure answers `null` — the caller loads nothing new.
+ * `times` gets the two halves' durations; `fresh` hashes every installed tree again.
  */
-async function listPackageRoots(projectId: string, logger: Logger): Promise<PackageRoots | null> {
+async function listPackageRoots(projectId: string, logger: Logger, times?: RederiveTimes, fresh = false): Promise<PackageRoots | null> {
   try {
     const runtime = await getRuntime();
     await runtime.whenReady();
+    const started = performance.now();
     // The installed declarative packages whose scope reaches this project, their bytes checked (`installedRoots.ts`).
-    const installed = await installedPackageRoots(projectId, reservedInstallNames(BUILTIN_PACKAGE_IDS), (name, reason) => logger.warn('Installed package refused', { projectId, name, reason }));
+    const installed = await installedPackageRoots(projectId, reservedInstallNames(BUILTIN_PACKAGE_IDS), (name, reason) => logger.warn('Installed package refused', { projectId, name, reason }), undefined, fresh);
+    const listed = performance.now();
+    if (times) times.installed_ms = Math.round(listed - started);
     const sourceRoots = runtime.services.get('package-source-roots');
     if (!sourceRoots) {
       logger.debug?.('package-source-roots unavailable — no project package roots', { projectId });
@@ -424,6 +490,7 @@ async function listPackageRoots(projectId: string, logger: Logger): Promise<Pack
     }
     armSourceRootsSubscription(sourceRoots, logger);
     const rows = await sourceRoots.listPackageSourceRoots(projectId);
+    if (times) times.sources_ms = Math.round(performance.now() - listed);
     const flagged = selectFlaggedPackageRoots(rows, logger);
     if (flagged.length > 0) logger.debug?.('Flagged package sources active', { projectId, count: flagged.length });
     return { roots: [...flagged, ...installed], disabled: selectDisabledPackageFolders(rows) };
@@ -485,7 +552,7 @@ export async function resyncProjectPackages(
 ): Promise<{ scanned: number; errors: PackageLoadError[] }> {
   await ensureProjectPackagesLoaded(projectId);
   const logger = getLogger().child('project-packages');
-  await rederiveFlaggedRoots(projectId, logger);
+  await rederiveFlaggedRoots(projectId, logger, undefined, true);
   const entries = activationState().scanners.get(projectId);
   // An empty list would unload every package of the project — never sync one.
   if (!entries) throw new Error(`Project packages are not activated: ${projectId}`);

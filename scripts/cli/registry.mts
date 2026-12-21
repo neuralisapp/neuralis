@@ -364,11 +364,12 @@ export const RESERVED_VERBS = [
 
 /**
  * The install a command acts on (the kernel's `locateInstall`: `explicit`, else
- * the walk up from `start`, else the records in `home`); none ⇒ a refusal naming
- * the rule (a skipped stale record is named only there).
+ * the walk up from `start`, else from `own` — this command's code folder, which
+ * counts only as a desktop bundle —, else the records in `home`); none ⇒ a refusal naming the rule (a skipped
+ * stale record is named only there).
  */
-export function resolveInstallDir(start: string, home: string = resolveNeuralisHome().home, explicit: string | null = null): string {
-  const found = locateInstall({ start, explicit, home });
+export function resolveInstallDir(start: string, home: string = resolveNeuralisHome().home, explicit: string | null = null, own: string | null = null): string {
+  const found = locateInstall({ start, explicit, home, own });
   if (!found.ok) {
     const refusal = locateRefusal(found);
     throw new CliExit(1, refusal.message, refusal.detail);
@@ -398,6 +399,7 @@ export function createCliContext(input: {
         input.installFrom,
         input.home ?? resolveNeuralisHome(input.env as NodeJS.ProcessEnv).home,
         input.explicitInstall ?? null,
+        input.packageDir,
       );
       return installDir;
     },

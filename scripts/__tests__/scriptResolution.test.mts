@@ -184,9 +184,11 @@ describe('neuralis/scripts resolution guard', () => {
     expect((statSync(join(written, 'app', 'config', 'installs.json')).mode & 0o777).toString(8)).toBe('600');
     expect(resolveInstallDir(nowhere, written)).toBe(image);
 
-    // LAZY: a context for a folder with no install builds fine and throws only on the read.
-    const ctx = createCliContext({ packageDir: hostRoot, cwd: nowhere, installFrom: nowhere, env: {}, stdin: process.stdin, stdout: () => {}, stderr: () => {}, home: noRecords });
+    // LAZY: a context whose code folder is no install either builds fine and throws only on the read.
+    const ctx = createCliContext({ packageDir: nowhere, cwd: nowhere, installFrom: nowhere, env: {}, stdin: process.stdin, stdout: () => {}, stderr: () => {}, home: noRecords });
     expect(ctx.cwd).toBe(nowhere);
     expect(() => ctx.installDir).toThrow(/not inside a Neuralis install folder/);
+    // A command run from elsewhere out of a host package (a checkout, an npx cache) is not that folder's: the record answers.
+    expect(createCliContext({ packageDir: hostRoot, cwd: nowhere, installFrom: nowhere, env: {}, stdin: process.stdin, stdout: () => {}, stderr: () => {}, home: written }).installDir).toBe(image);
   });
 });

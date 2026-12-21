@@ -40,7 +40,7 @@ import type { ArchiveCaps } from './zipReader';
 /** A folder refusal in the fetcher's words. */
 function fetchRefusalOf(err: unknown): unknown {
   if (!(err instanceof PackageFolderRefusal)) return err;
-  if (err.code === 'path_unreadable') return new FetchRefusal(422, err.code, 'The host cannot read that folder. In Docker, make it visible first: `neuralis mount add <folder>`.');
+  if (err.code === 'path_unreadable') return new FetchRefusal(422, err.code, 'The host cannot read that folder. A folder on your own computer installs without --on-server (the CLI packs it there). In Docker, --on-server takes the path inside the container: a folder added with `neuralis mount add` is read under its /mounts/<name> path.');
   return new FetchRefusal(err.code === 'archive_too_large' ? 413 : 422, err.code, err.message);
 }
 

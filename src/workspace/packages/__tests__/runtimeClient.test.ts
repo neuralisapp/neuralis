@@ -20,7 +20,9 @@ import {
   loadScopedSnapshot,
   onScopedSnapshotPendingChange,
   fetchPackageSnapshot,
+  subscribeToRuntimeEvents,
 } from '../runtimeClient';
+import { _resetEventHub } from '../../realtime/eventHub';
 
 function makeSnapshot(revision: string): PackageRuntimeSnapshot {
   return { revision, generatedAt: 0, packages: [], tools: [], surfaces: [] } as unknown as PackageRuntimeSnapshot;
@@ -234,5 +236,51 @@ describe('loadScopedSnapshot — the bounded scoped wait', () => {
     resolve(answer(makeSnapshot('late')));
     await vi.advanceTimersByTimeAsync(RETRY_MS * 3);
     expect(delivered).toEqual([]);
+  });
+});
+
+/**
+ * An install or removal publishes `runtime:invalidated` on the hub; the client
+ * refetches its scoped snapshot and hands it to every snapshot listener (the
+ * dock), so an app icon appears or leaves without a reload.
+ */
+describe('subscribeToRuntimeEvents — runtime:invalidated', () => {
+  class HubSource {
+    static last: HubSource | null = null;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    private message: ((ev: MessageEvent) => void) | null = null;
+    constructor(readonly url: string) { HubSource.last = this; }
+    addEventListener(type: string, fn: (ev: MessageEvent) => void): void { if (type === 'message') this.message = fn; }
+    close(): void {}
+    frame(channel: string, name: string, payload: unknown): void { this.message?.({ data: JSON.stringify({ channel, name, payload }) } as MessageEvent); }
+  }
+
+  afterEach(() => {
+    _resetEventHub();
+    vi.unstubAllGlobals();
+  });
+
+  it('a frame refetches the scoped snapshot and notifies the listeners; a frame on another channel does neither', async () => {
+    vi.stubGlobal('EventSource', HubSource);
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => makeSnapshot('after-install') }) as unknown as Response);
+    vi.stubGlobal('fetch', fetchMock);
+    const seen: string[] = [];
+    const stopListening = onSnapshotChange((snapshot) => { seen.push(snapshot.revision); });
+    const stop = subscribeToRuntimeEvents({ projectId: 'p-inv', agentId: 'a1' });
+    try {
+      HubSource.last!.frame('project', 'record_changed', { projectId: 'p-inv' });
+      await new Promise((resolve) => { setTimeout(resolve, 0); });
+      expect(fetchMock).not.toHaveBeenCalled();
+      HubSource.last!.frame('runtime', 'invalidated', { revision: 'r2', reason: 'package-install' });
+      await vi.waitFor(() => expect(seen).toEqual(['after-install']));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const headers = (fetchMock.mock.calls[0] as unknown as [string, { headers: Headers }])[1].headers;
+      expect(headers.get('X-Project-Id')).toBe('p-inv');
+      expect(headers.get('X-Agent-Id')).toBe('a1');
+    } finally {
+      stop();
+      stopListening();
+    }
   });
 });

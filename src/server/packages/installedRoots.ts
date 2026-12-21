@@ -19,14 +19,17 @@
  * `canReachPackageOwner`, read from the same held rows — the root stays one.
  *
  * Cost: the record is parsed once per process and held until the installer
- * writes it (`noteInstallRecordChanged`); a re-derivation hashes each selected tree once
- * (one directory walk and its bytes — ≈ 1 ms for a 50-file plugin) and parses its git source's address once. Roots are
+ * writes it (`noteInstallRecordChanged`); each stored tree is hashed in full once per process
+ * (one directory walk and its bytes — ≈ 1 ms for a 50-file plugin; the approval that placed it counts)
+ * and again on a rescan — every other re-derivation stats its folder (one `Set` entry per tree, ≈ 100 B)
+ * and parses its git source's address once. Roots are
  * derived at a project's activation and on a source or install change; per
  * request only `canReachPackageOwner` runs: one map lookup by name over the
  * held rows (the first call after an install write re-reads the record).
  */
 
 import { readFileSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { canAccessScope, installRowReaches, parseInstallRecordFile, parsePackageInstanceId, sourceRepositoryLink, type InstallRecord, type MarketplaceEntryOverlay, type ScopeAccessContext, type ScopeOrigin, type SourceScope } from '@neuralis/package-system/contracts';
 import { installRecordPath, pluginCacheDir, resolveNeuralisHome } from '@neuralis/package-system/paths';
 import { forgetResourceOwners } from '@neuralis/package-system/policies';
@@ -68,11 +71,44 @@ function judgedTree(dir: string, approved: string, actual: string | null): Store
  * The stored tree when its bytes are the approved ones; otherwise the refusal, by name. The hash is
  * streamed: every caller sits on a request path (the package list, the root derivation behind an
  * approval or a rescan), and a large stored tree must not hold the event loop.
+ *
+ * A tree is hashed in full once per process: a match is remembered by (folder, content hash), and the
+ * next verdict on that pair only asks whether the folder is still there. `fresh` (a rescan) hashes it
+ * again; a mismatch forgets the pair. The memory lives here alone, never in `packageContentHashOf`
+ * (the start check of code rows hashes every byte at each start).
  */
-export async function storedTreeVerdictOf(home: string, row: Pick<InstallRecord, 'dir' | 'contentHash'>): Promise<StoredTreeVerdict> {
+export async function storedTreeVerdictOf(home: string, row: Pick<InstallRecord, 'dir' | 'contentHash'>, fresh = false): Promise<StoredTreeVerdict> {
   if (!row.contentHash || !row.dir) return { ok: false, reason: 'the record names no stored tree' };
   const dir = pluginCacheDir(home, row.dir);
-  return judgedTree(dir, row.contentHash, await packageContentHashOf(dir).catch(() => null));
+  const key = verifiedKey(dir, row.contentHash);
+  const known = verifiedTrees();
+  if (!fresh && known.has(key)) {
+    if (await stat(dir).then((s) => s.isDirectory(), () => false)) return { ok: true, dir };
+    known.delete(key);
+    return { ok: false, reason: 'the bytes are missing' };
+  }
+  const verdict = judgedTree(dir, row.contentHash, await packageContentHashOf(dir).catch(() => null));
+  if (verdict.ok) known.add(key);
+  else known.delete(key);
+  return verdict;
+}
+
+// ONE set per process, like the record below: an approval in one server bundle seeds what a derive in another reads.
+const VERIFIED_KEY = Symbol.for('@neuralis/neuralis/installed-roots/verified/v1');
+function verifiedTrees(): Set<string> {
+  return ((globalThis as Record<symbol, unknown>)[VERIFIED_KEY] ??= new Set<string>()) as Set<string>;
+}
+const verifiedKey = (dir: string, contentHash: string): string => `${dir}\0${contentHash}`;
+
+/** An approval placed `dir` and hashed it back to `contentHash` in full: its next verdict needs no hash. */
+export function noteVerifiedTree(home: string, dir: string, contentHash: string): void {
+  verifiedTrees().add(verifiedKey(pluginCacheDir(home, dir), contentHash));
+}
+
+/** A store folder no row names any more: whatever was verified there is forgotten with it. */
+export function forgetVerifiedTree(home: string, dir: string): void {
+  const prefix = `${pluginCacheDir(home, dir)}\0`;
+  for (const key of verifiedTrees()) if (key.startsWith(prefix)) verifiedTrees().delete(key);
 }
 
 /** The owner scope the engine isolates a row's instance by: the project's for a platform or project row, else that person's or agent's. */
@@ -130,13 +166,14 @@ function heldRecord(appRoot: string): NonNullable<CacheSlot['cached']> {
 /**
  * The project's installed roots whose bytes are the approved ones and whose
  * name the host does not reserve (`reserved`: `reservedInstallNames`); `refused`
- * gets the others, by name.
+ * gets the others, by name. `fresh`: every tree hashed again ({@link storedTreeVerdictOf}).
  */
 export async function installedPackageRoots(
   projectId: string,
   reserved: ReadonlySet<string>,
   refused: (name: string, reason: string) => void = () => undefined,
   roots: { home: string; appRoot: string } = resolveNeuralisHome(),
+  fresh = false,
 ): Promise<InstalledRoot[]> {
   const out: InstalledRoot[] = [];
   for (const { row, ownerScope } of selectInstalledRows(declarativeRows(roots.appRoot), projectId)) {
@@ -144,7 +181,7 @@ export async function installedPackageRoots(
       refused(row.name, 'its name is one the host reserves for its own packages and their data folders');
       continue;
     }
-    const verdict = await storedTreeVerdictOf(roots.home, row);
+    const verdict = await storedTreeVerdictOf(roots.home, row, fresh);
     if (!verdict.ok) {
       refused(row.name, verdict.reason);
       continue;

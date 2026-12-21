@@ -21,7 +21,7 @@ describe('the npm child', () => {
       npm_config__authToken: 'x', NEURALIS_HOME: '/home/me/.neuralis', HTTPS_PROXY: 'http://proxy:3128', NODE_EXTRA_CA_CERTS: '/etc/ca.pem',
     }, '/tmp/sandbox', 'linux', '/opt/res/node/bin/node');
     expect(env).toEqual({
-      PATH: '/opt/res/node/bin:/usr/bin:/bin', HTTPS_PROXY: 'http://proxy:3128', NODE_EXTRA_CA_CERTS: '/etc/ca.pem', HOME: '/tmp/sandbox', npm_config_update_notifier: 'false',
+      PATH: '/opt/res/node/bin:/usr/bin:/bin:/usr/local/bin', HTTPS_PROXY: 'http://proxy:3128', NODE_EXTRA_CA_CERTS: '/etc/ca.pem', HOME: '/tmp/sandbox', npm_config_update_notifier: 'false',
     });
   });
 

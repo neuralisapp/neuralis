@@ -34,7 +34,8 @@
 import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { join, posix, sep } from 'node:path';
-import { INSTALL_LINKS_MAX, validateLinkReportInput, type InstallLinkLeftOut, type PlatformPackageLinks, type PlatformPackageRequest, type PlatformPackagesPort } from '@neuralis/package-system/contracts';
+import { INSTALL_LINKS_MAX, validateLinkReportInput, type InstallLinkLeftOut, type PlatformPackageLinks, type PlatformPackagesPort } from '@neuralis/package-system/contracts';
+import type { StoredPackageRequest } from './pendingScope';
 import { ArchiveRefusal, type ArchiveCaps } from './zipReader';
 
 /** One link an unpacker met: its tree-relative path and the target it names (`fromRoot`: a tar hard link's target is a path from the archive's root). */
@@ -247,7 +248,7 @@ export async function stagedFile(root: string, path: string, maxBytes: number): 
 }
 
 /** A waiting request as the preview reads it: its folder's artifact (`tree` — a declarative staging — or `package.tgz`). */
-type PreviewedRequest = PlatformPackageRequest & { artifact?: string };
+type PreviewedRequest = StoredPackageRequest & { artifact?: string };
 type PreviewPort = Pick<PlatformPackagesPort, 'previewFiles' | 'previewFile'>;
 
 /**

@@ -197,14 +197,10 @@ export const workspaceHostPort: WorkspaceHostPort = {
   // The layout-preserving twin of `reload()`. `reload` is `reset()` +
   // `bootstrap()`, and `reset()` returns `initialState()` — which wipes
   // `runtimeByAgentId`, i.e. EVERY project's widget layouts, and persist then
-  // erases them from localStorage too. `selectProject` re-fetches the agent
-  // list and re-points the session (falling back to the first surviving agent
-  // when the current one is gone) while explicitly leaving that map alone.
-  reloadAgents: async () => {
-    const projectId = useWorkspaceStore.getState().session.projectId;
-    if (!projectId) return;
-    await useWorkspaceStore.getState().selectProject(projectId);
-  },
+  // erases them from localStorage too. `refreshAgents` re-reads the agent list
+  // and keeps the current agent (the first surviving one when it is gone),
+  // without a loading state and without touching that map.
+  reloadAgents: () => useWorkspaceStore.getState().refreshAgents(),
 
   getGrantedFeatures: (projectId, userId) => {
     // DENY BY DEFAULT. `useUserId()` is null while the NextAuth session loads

@@ -66,10 +66,10 @@
   },
   "binaries": {
     "node": {
-      "name": "Node.js", "version": "26.13.1", "license": "MIT",
-      "source": "https://github.com/nodejs/node/tree/v26.13.1",
+      "name": "Node.js", "version": "26.15.1", "license": "MIT",
+      "source": "https://github.com/nodejs/node/tree/v26.15.1",
       "note": "the runtime of the image; its LICENSE also carries the licences of the libraries Node.js bundles",
-      "files": [{ "label": "LICENSE", "file": "upstream/node-26.13.1/LICENSE", "url": "https://raw.githubusercontent.com/nodejs/node/v26.13.1/LICENSE", "sha256": "8e603aa87c70d36e497004f0dec63111511cb61b7d65ace12e10ea791599286c" }]
+      "files": [{ "label": "LICENSE", "file": "upstream/node-26.15.1/LICENSE", "url": "https://raw.githubusercontent.com/nodejs/node/v26.15.1/LICENSE", "sha256": "1566d3e45ef9276ddbf693d9eb7e4fa60d25261c13f9feebb800158294d88cc8" }]
     },
     "qdrant": {
       "name": "Qdrant", "version": "1.20.2", "license": "Apache-2.0",

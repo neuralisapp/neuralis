@@ -212,7 +212,7 @@ describe.skipIf(!npmCli)('git — one pinned commit, https only, no redirect, th
     writeFileSync(bin, `#!/bin/sh\ntouch ${marker}\nexec git "$@"\n`);
     chmodSync(bin, 0o755);
     for (const url of ['https://127.0.0.1/x.git', 'https://169.254.169.254/x.git', 'https://[::1]/x.git']) {
-      expect(await refusal(fetcher({ gitBinary: bin })({ source: 'url', url }, temp('nrs-stage-'))), url).toBe('422:address_refused');
+      expect(await refusal(fetcher({ gitBinary: () => bin })({ source: 'url', url }, temp('nrs-stage-'))), url).toBe('422:address_refused');
     }
     expect(existsSync(marker)).toBe(false);
   });
@@ -242,7 +242,7 @@ describe.skipIf(!npmCli)('git — one pinned commit, https only, no redirect, th
     const bin = join(temp('nrs-git-bin-'), 'git');
     writeFileSync(bin, `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "--verify" ]; then echo ${'f'.repeat(40)}; exit 0; fi; done\nexec git "$@"\n`);
     chmodSync(bin, 0o755);
-    expect(await refusal(gitFetcher({ gitBinary: bin })({ source: 'url', url: at('pkg.git'), sha: commits.pkg }, temp('nrs-stage-')))).toBe('409:commit_mismatch');
+    expect(await refusal(gitFetcher({ gitBinary: () => bin })({ source: 'url', url: at('pkg.git'), sha: commits.pkg }, temp('nrs-stage-')))).toBe('409:commit_mismatch');
   }, 60_000);
 
   it('the production path: every git call carries the three transport settings and no credential helper', async () => {
@@ -251,7 +251,7 @@ describe.skipIf(!npmCli)('git — one pinned commit, https only, no redirect, th
     writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" >> ${log}\nenv >> ${log}.env\nexit 1\n`);
     chmodSync(bin, 0o755);
     // Production scheme (no `gitScheme`), a public address from the floor's seam.
-    const prod = fetcher({ gitBinary: bin, resolveTarget: async () => ({ hostname: 'github.com', port: 443, address: '93.184.216.34', family: 4 }) });
+    const prod = fetcher({ gitBinary: () => bin, resolveTarget: async () => ({ hostname: 'github.com', port: 443, address: '93.184.216.34', family: 4 }) });
     expect(await refusal(prod({ source: 'github', repo: 'acme/x' }, temp('nrs-stage-')))).toBe('502:git_failed');
     const argv = readFileSync(log, 'utf8').split('\n');
     for (const setting of ['protocol.allow=never', 'protocol.https.allow=always', 'http.followRedirects=false', 'http.curloptResolve=github.com:443:93.184.216.34', 'credential.helper=', 'core.symlinks=false']) {
@@ -262,6 +262,17 @@ describe.skipIf(!npmCli)('git — one pinned commit, https only, no redirect, th
     expect(env).toContain('GIT_CONFIG_NOSYSTEM=1');
     expect(env).not.toMatch(/^(GIT_ASKPASS|SSH_AUTH_SOCK|NPM_TOKEN|GITHUB_TOKEN)=/m);
   });
+
+  it('a host without git answers 503 git_unavailable in one sentence, before any address is looked up; a git gone mid-fetch says the same (paired: a present git fetches)', async () => {
+    const said = async (p: Promise<unknown>): Promise<string> => p.then(() => 'resolved', (err: unknown) => (err instanceof FetchRefusal ? `${err.status} ${err.code}: ${err.message}` : String(err)));
+    const sentence = '503 git_unavailable: This host has no git, so it cannot fetch a package from a git address. Install Git, then try again.';
+    let looked = 0;
+    const none = fetcher({ gitBinary: () => null, resolveTarget: async () => { looked += 1; return { hostname: 'github.com', port: 443, address: '93.184.216.34', family: 4 }; } });
+    expect(await said(none({ source: 'github', repo: 'acme/x' }, temp('nrs-stage-')))).toBe(sentence);
+    expect(looked).toBe(0);
+    expect(await said(gitFetcher({ gitBinary: () => join(temp('nrs-git-bin-'), 'gone') })({ source: 'url', url: at('pkg.git') }, temp('nrs-stage-')))).toBe(sentence);
+    expect('tree' in await gitFetcher()({ source: 'url', url: at('pkg.git') }, temp('nrs-stage-'))).toBe(true);
+  }, 60_000);
 
   it('gitChildEnv drops an inherited credential helper, askpass and tokens; gitInstallConfig brackets an IPv6 pin', () => {
     const env = gitChildEnv('/tmp/h', { PATH: '/usr/bin', GIT_ASKPASS: '/x', GIT_CONFIG_GLOBAL: '/home/u/.gitconfig', GIT_CONFIG_PARAMETERS: "'credential.helper'='store'", GITHUB_TOKEN: 't', NPM_TOKEN: 'n' }, 'linux');
@@ -545,6 +556,8 @@ describe.skipIf(!npmCli)('path — a packed copy of a folder outside the host', 
     const folder = src();
     const stage = (): string => temp('nrs-stage-');
     expect(await refusal(fetcher()({ source: 'path', path: join(folder, 'absent') }, stage()))).toBe('422:path_unreadable');
+    // The answer says which path form the host reads, not only that a mount is missing.
+    await expect(fetcher()({ source: 'path', path: join(folder, 'absent') }, stage())).rejects.toMatchObject({ message: expect.stringContaining('In Docker, --on-server takes the path inside the container: a folder added with `neuralis mount add` is read under its /mounts/<name> path.') });
     expect(await refusal(fetcher({ forbiddenRoots: () => [folder] })({ source: 'path', path: join(folder, 'dist') }, stage()))).toBe('422:path_refused');
     expect(await refusal(fetcher({ forbiddenRoots: () => [join(folder, 'dist')] })({ source: 'path', path: folder }, stage()))).toBe('422:path_refused');
     const escaping = src();

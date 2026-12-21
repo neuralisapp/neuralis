@@ -4,7 +4,7 @@
  * eventHub — ONE multiplexed EventSource for the whole workspace.
  *
  * Replaces the separate client EventSources (runtime, presence, workflow,
- * conversation, filesystem, project, devices, notifications, members) with a single connection to the host
+ * conversation, filesystem, project, devices, agents, notifications, members) with a single connection to the host
  * `GET /api/events` hub. On
  * HTTP/1.1 the browser caps ~6 connections per origin; the workspace used to
  * hold one always-on connection per channel PLUS one workflow connection per
@@ -22,7 +22,7 @@
  * filesystem subscribers register an `agentId`, and the union drives the
  * `?agentIds=` query so the server authorizes exactly the visible agents
  * (per-agent authz happens server-side). A set change reopens the connection
- * (debounced); presence/workflow/runtime/project/devices carry no agent scope.
+ * (debounced); presence/workflow/runtime/project/devices/agents carry no agent scope.
  *
  * The server REPLAYS current state on connect (presence per slot, the runtime
  * revision) to the listeners that exist THEN — the hub keeps no replay of its
@@ -46,7 +46,7 @@ import { createReconnectDetector } from '@neuralis/package-system/client';
  * `members` is host-only the same way: "who is online changed in this
  * project" (`{ projectId }` only), read by the dock's People view.
  */
-export type HubChannel = 'runtime' | 'presence' | 'workflow' | 'filesystem' | 'conversation' | 'project' | 'devices' | 'notifications' | 'members' | 'meta';
+export type HubChannel = 'runtime' | 'presence' | 'workflow' | 'filesystem' | 'conversation' | 'project' | 'devices' | 'agents' | 'notifications' | 'members' | 'meta';
 
 type ChannelListener = (name: string, payload: unknown) => void;
 type ChangeListener = () => void;
@@ -84,6 +84,7 @@ const channelListeners: Record<HubChannel, Set<ChannelListener>> = {
   conversation: new Set(),
   project: new Set(),
   devices: new Set(),
+  agents: new Set(),
   notifications: new Set(),
   members: new Set(),
   meta: new Set(),
@@ -318,6 +319,37 @@ export function subscribeProjectRecordChanges(params: {
     },
   });
   reconnect.arm();
+  return () => {
+    if (timer) clearTimeout(timer);
+    unsubscribe();
+  };
+}
+
+/**
+ * The workspace's agent feed: an agent of this project was created, edited or
+ * deleted. The `agents:changed` frame carries `{ projectId }` only — the caller
+ * re-reads the list with its own rights — and a burst (a team of N agents is N
+ * frames) is ONE re-read after the trailing debounce. Recovery after a hub drop
+ * rides the `project` feed's reconnect re-read, which re-reads the agents too.
+ */
+export function subscribeAgentChanges(params: {
+  projectId: string;
+  onChange: () => void;
+  debounceMs?: number;
+}): () => void {
+  const debounceMs = params.debounceMs ?? 250;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const unsubscribe = subscribeHub({
+    projectId: params.projectId,
+    channel: 'agents',
+    onEvent: () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        params.onChange();
+      }, debounceMs);
+    },
+  });
   return () => {
     if (timer) clearTimeout(timer);
     unsubscribe();

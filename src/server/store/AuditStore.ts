@@ -57,6 +57,8 @@ export type AuditAction =
   | 'package.install'
   | 'package.uninstall'
   | 'package.update'
+  // An update that followed a catalogue rename: the row moved to its new name (`details.from`, `details.to`).
+  | 'package.rename'
   | 'package.request'
   | 'package.request_dismissed'
   // A catalogue added to, read again in, or removed from a scope's list (`details.change`).

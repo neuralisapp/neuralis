@@ -10,7 +10,7 @@
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { installKindOf } from '@neuralis/package-system/paths';
+import { describeSandboxProbe, installKindOf, probeSandboxHelper } from '@neuralis/package-system/paths';
 import { appPort } from './checkpoint.mts';
 import { CliExit, type CliContext } from './cli/registry.mts';
 import { readEnvFile } from './setup/envFile.mts';
@@ -22,7 +22,25 @@ export function startArgs(port: number): string[] {
   return ['start', '-p', String(port), '--keepAliveTimeout', '55000'];
 }
 
-export type StartDeps = { spawn: typeof spawn };
+export type StartDeps = { spawn: typeof spawn; probe?: typeof probeSandboxHelper; platform?: NodeJS.Platform };
+
+/**
+ * Linux: the confinement helper a clone's app gets — the shell's
+ * `NEURALIS_LANDLOCK_SANDBOXER`, then `/usr/local/bin`, then `~/.local/bin`,
+ * the first the kernel's ONE probe proves (`--selftest`, one spawn per
+ * candidate tried). Without one, confined shells stay refused.
+ */
+export function cloneSandboxHelper(env: Readonly<Record<string, string | undefined>>, probe: typeof probeSandboxHelper = probeSandboxHelper): { path: string } | { why: string } {
+  const candidates = [env.NEURALIS_LANDLOCK_SANDBOXER, '/usr/local/bin/nrs-sandboxer', env.HOME ? join(env.HOME, '.local', 'bin', 'nrs-sandboxer') : undefined];
+  let why = describeSandboxProbe('helper_missing');
+  for (const path of candidates) {
+    if (!path) continue;
+    const verdict = probe(path, { platform: 'linux' });
+    if (verdict.helper) return { path };
+    if (verdict.reason !== 'helper_missing') why = `${path}: ${describeSandboxProbe(verdict.reason)}`;
+  }
+  return { why };
+}
 
 export async function run(argv: string[], ctx: CliContext, deps: StartDeps = { spawn }): Promise<number> {
   if (argv[0] === '--help' || argv[0] === '-h') {
@@ -38,8 +56,18 @@ export async function run(argv: string[], ctx: CliContext, deps: StartDeps = { s
   const file = await readEnvFile(ctx.installDir);
   const port = appPort({ NEURALIS_APP_PORT: ctx.env.NEURALIS_APP_PORT ?? file.NEURALIS_APP_PORT });
   const next = createRequire(join(ctx.packageDir, 'package.json')).resolve('next/dist/bin/next');
+  const env = { ...ctx.env } as NodeJS.ProcessEnv;
+  if ((deps.platform ?? process.platform) === 'linux') {
+    const helper = cloneSandboxHelper(ctx.env, deps.probe);
+    if ('path' in helper) {
+      env.NEURALIS_LANDLOCK_SANDBOXER = helper.path;
+      ctx.stderr(`  Shell sandbox: ${helper.path}\n`);
+    } else {
+      ctx.stderr(`  ! No shell sandbox helper (${helper.why}): agents' shell commands stay refused. Put nrs-sandboxer in /usr/local/bin or ~/.local/bin, or name it in NEURALIS_LANDLOCK_SANDBOXER.\n`);
+    }
+  }
   ctx.stderr(`  Starting the app on port ${port}…\n`);
-  const child = deps.spawn(process.execPath, [next, ...startArgs(port)], { cwd: ctx.packageDir, stdio: 'inherit' });
+  const child = deps.spawn(process.execPath, [next, ...startArgs(port)], { cwd: ctx.packageDir, stdio: 'inherit', env });
   return new Promise((done) => {
     child.on('error', (err) => {
       ctx.stderr(`  ✗ ${err.message}\n`);

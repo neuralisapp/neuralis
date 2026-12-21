@@ -18,7 +18,7 @@ import { ThemeProvider } from './theme/ThemeContext';
 import { WorkspaceShell } from './shell/WorkspaceShell';
 import { StageHost } from './shell/StageHost';
 import { NeuralisHostProvider } from './NeuralisHostProvider';
-import { subscribeProjectRecordChanges } from './realtime/eventHub';
+import { subscribeAgentChanges, subscribeProjectRecordChanges } from './realtime/eventHub';
 import { useNotificationsFeed } from './notifications/notificationsClient';
 import { resyncSession } from '@/app/providers';
 
@@ -212,7 +212,9 @@ export function WorkspaceRoot({ initialSnapshot, refreshSnapshot }: WorkspaceRoo
   // members/roles edited, restored) — the frame reaches this hub whichever
   // project it is keyed on — or the hub came back after a drop. Re-read the
   // LIST only: `refreshProjects` keeps the layout and session, where
-  // `reload()` would wipe them.
+  // `reload()` would wipe them. The agent list is read again too: a role or
+  // membership change moves which agents this user sees, and the reconnect
+  // re-read covers an `agents` frame sent while the hub was down.
   //
   // The same subscription carries the workspace's ONE recovery arm: on every
   // hub connect (the host answers again — `/api/events` opens only once its
@@ -223,19 +225,29 @@ export function WorkspaceRoot({ initialSnapshot, refreshSnapshot }: WorkspaceRoo
   // snapshot the dock still waits on, and its `ui` view re-imports a module
   // whose `import()` was rejected. The presence cache keeps its own connect rule.
   const refreshProjects = useWorkspaceStore((s) => s.refreshProjects);
+  const refreshAgents = useWorkspaceStore((s) => s.refreshAgents);
   const authStatusRef = useRef(authStatus);
   authStatusRef.current = authStatus;
   useEffect(() => {
     if (!projectId) return;
     return subscribeProjectRecordChanges({
       projectId,
-      onChange: () => { void refreshProjects(); },
+      onChange: () => { void refreshProjects().then(refreshAgents); },
       onConnected: () => {
         void useWorkspaceStore.getState().reloadUnavailable();
         if (authStatusRef.current === 'unauthenticated') resyncSession();
       },
     });
-  }, [projectId, refreshProjects]);
+  }, [projectId, refreshProjects, refreshAgents]);
+
+  // An agent of this project was created, edited or deleted — by a person in
+  // another tab, or by an agent through its skill. The frame is `{ projectId }`
+  // only; the list is read again with this user's own rights, so an agent made
+  // private elsewhere leaves this dock too.
+  useEffect(() => {
+    if (!projectId) return;
+    return subscribeAgentChanges({ projectId, onChange: () => { void refreshAgents(); } });
+  }, [projectId, refreshAgents]);
 
   const loading = (
     <div className="h-full flex items-center justify-center">

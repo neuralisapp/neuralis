@@ -33,7 +33,7 @@
  * `subjectRecordOf`), never the raw file.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -282,7 +282,9 @@ export async function run(argv: string[], ctx: CliContext): Promise<number> {
   if (unknown.length > 0 || ['--apply', '--dry-run', '--check'].filter((mode) => args.has(mode)).length > 1) throw new CliExit(1, 'Usage: neuralis upgrade [--dry-run | --check | --apply]');
   const installDir = ctx.installDir;
   await loadHostEnv(installDir);
-  const roots = resolveNeuralisHome();
+  // The data home resolved once through its links (a home on another disk linked into place): a module refuses only a link inside it.
+  const found = resolveNeuralisHome();
+  const roots = existsSync(found.home) ? resolveNeuralisHome({ ...process.env, NEURALIS_HOME: realpathSync(found.home) }) : found;
   if (args.has('--check')) {
     const pending = await pendingUpgrades(UPGRADES_DIR, roots.appRoot);
     if (pending.length === 0) {

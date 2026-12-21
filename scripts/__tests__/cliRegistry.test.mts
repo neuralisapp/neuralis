@@ -215,9 +215,10 @@ describe('one dispatch path', () => {
     const floor = Number(/const NODE_MAJOR_FLOOR = (\d+);/.exec(bin)?.[1]);
     expect(floor).toBe(26);
     expect(bin).toContain('Neuralis needs Node.js ${NODE_MAJOR_FLOOR} or newer (found ${process.versions.node})');
-    for (const manifest of [join(hostRoot, 'package.json'), join(hostRoot, '..', 'create-neuralis', 'package.json')]) {
-      expect((JSON.parse(readFileSync(manifest, 'utf-8')) as { engines?: { node?: string } }).engines?.node, manifest).toBe(`>=${floor}`);
-    }
+    expect((JSON.parse(readFileSync(join(hostRoot, 'package.json'), 'utf-8')) as { engines?: { node?: string } }).engines?.node).toBe(`>=${floor}`);
+    // The scaffolder declares no floor: npm picks an engine-matching version first, so one would send an older
+    // Node to an old scaffolder that writes before it fails; the newest one refuses by name instead.
+    expect((JSON.parse(readFileSync(join(hostRoot, '..', 'create-neuralis', 'package.json'), 'utf-8')) as { engines?: unknown }).engines).toBeUndefined();
     expect(readFileSync(join(hostRoot, '..', 'create-neuralis', 'index.mjs'), 'utf-8')).toContain(`const NODE_MAJOR_FLOOR = ${floor};`);
     // A clone's `npm install` refuses before it resolves or writes anything.
     expect((JSON.parse(readFileSync(join(hostRoot, 'package.json'), 'utf-8')) as { devEngines?: unknown }).devEngines).toEqual({ runtime: { name: 'node', version: `>=${floor}`, onFail: 'error' } });
@@ -329,9 +330,9 @@ describe('--install names the install from anywhere, before or after the verb', 
       expect(res.status, `${argv.join(' ')}: ${res.stdout}${res.stderr}`).toBe(0);
       expect(res.stdout).toContain('No checkpoints under');
     }
-    // PAIRED CONTROL: without it, from there, the refusal names the flag.
-    const lost = spawnSync(process.execPath, ['--import', pathToFileURL(join(hostRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href, join(scriptsDir, 'cli', 'registry.mts'), 'checkpoint', 'list'], { cwd: elsewhere, encoding: 'utf-8', env: { ...process.env, NEURALIS_HOME: home } });
+    // PAIRED CONTROL: the flag is consumed — naming a folder that is no install refuses by the flag's own words.
+    const lost = spawnSync(process.execPath, ['--import', pathToFileURL(join(hostRoot, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href, join(scriptsDir, 'cli', 'registry.mts'), 'checkpoint', 'list', '--install', elsewhere], { cwd: elsewhere, encoding: 'utf-8', env: { ...process.env, NEURALIS_HOME: home } });
     expect(lost.status).toBe(1);
-    expect(lost.stderr).toContain('--install <folder>');
+    expect(lost.stderr).toContain(elsewhere);
   }, 60_000);
 });

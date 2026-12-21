@@ -68,6 +68,9 @@ export function rightsOf(caller: SessionContext, authorize: InstallAuthorize): I
   };
 }
 
+/** A pending request as its `request.json` holds it: the surfaces' names are read from its bytes when it is shown. */
+export type StoredPackageRequest = Omit<PlatformPackageRequest, 'surfaceNames'>;
+
 /** The scope a request installs into: a declarative request's own, a code request's project, user or agent level; `undefined` for a platform code package. */
 export function requestScope(request: Pick<PlatformPackageRequest, 'summary'>): InstallScope | undefined {
   const { kind, scope } = request.summary;
@@ -81,17 +84,17 @@ export function needsPerson(request: Pick<PlatformPackageRequest, 'summary'>): b
 }
 
 /** Who may read a waiting request's files: its asker, and whoever may approve it — the ONE preview gate. */
-export async function requestPreviewable(caller: SessionContext, request: PlatformPackageRequest, rights: InstallRights): Promise<boolean> {
+export async function requestPreviewable(caller: SessionContext, request: StoredPackageRequest, rights: InstallRights): Promise<boolean> {
   return request.requestedBy === caller.userId || rights('approve', requestScope(request));
 }
 
 /** Who sees a waiting request: whoever may read its files, and a `platform.packages` holder for one a person approves. */
-export async function requestVisible(caller: SessionContext, request: PlatformPackageRequest, rights: InstallRights): Promise<boolean> {
+export async function requestVisible(caller: SessionContext, request: StoredPackageRequest, rights: InstallRights): Promise<boolean> {
   if (await requestPreviewable(caller, request, rights)) return true;
   return needsPerson(request) && rights('ask');
 }
 
-export async function visibleRequests<T extends PlatformPackageRequest>(caller: SessionContext, requests: readonly T[], rights: InstallRights): Promise<T[]> {
+export async function visibleRequests<T extends StoredPackageRequest>(caller: SessionContext, requests: readonly T[], rights: InstallRights): Promise<T[]> {
   const out: T[] = [];
   for (const request of requests) if (await requestVisible(caller, request, rights)) out.push(request);
   return out;
@@ -102,13 +105,13 @@ export async function visibleRequests<T extends PlatformPackageRequest>(caller: 
  * how many the others are (a count, never their names) — the queue is the
  * host's, so its holder can tell a full queue apart and dismiss one by id.
  */
-export async function requestQueue<T extends PlatformPackageRequest>(caller: SessionContext, requests: readonly T[], rights: InstallRights): Promise<{ requests: T[]; hiddenRequests?: number }> {
+export async function requestQueue<T extends StoredPackageRequest>(caller: SessionContext, requests: readonly T[], rights: InstallRights): Promise<{ requests: T[]; hiddenRequests?: number }> {
   const shown = await visibleRequests(caller, requests, rights);
   return { requests: shown, ...((await rights('ask')) ? { hiddenRequests: requests.length - shown.length } : {}) };
 }
 
 /** Who may withdraw a request: whoever sees it, and a `platform.packages` holder for any (dismissing installs nothing; approving stays the scope's). */
-export async function requestDismissable(caller: SessionContext, request: PlatformPackageRequest, rights: InstallRights): Promise<boolean> {
+export async function requestDismissable(caller: SessionContext, request: StoredPackageRequest, rights: InstallRights): Promise<boolean> {
   return (await requestVisible(caller, request, rights)) || rights('ask');
 }
 
@@ -137,7 +140,7 @@ export async function visibleRows<T extends { scope?: InstallScope }>(rows: read
  * refusal's words; `null` otherwise. Counted per asker, so one member holds at
  * most `max` of the host's queue however many agents and projects they reach.
  */
-export function pendingCeilingRefusal(requests: readonly PlatformPackageRequest[], scope: InstallScope | undefined, max: number, askedBy: string, openUploads = 0): string | null {
+export function pendingCeilingRefusal(requests: readonly StoredPackageRequest[], scope: InstallScope | undefined, max: number, askedBy: string, openUploads = 0): string | null {
   if (!ownScope(scope)) return null;
   const waiting = requests.filter((r) => r.requestedBy === askedBy && ownScope(requestScope(r))).length + openUploads;
   return waiting >= max ? `${waiting} requests and open uploads you asked for your own or your agents' scopes already wait (the "Pending Packages per User" setting) — approve or dismiss one first.` : null;

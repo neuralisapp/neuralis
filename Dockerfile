@@ -9,13 +9,13 @@
 # Refresh (deliberately, as its own commit, with the new digests recorded):
 #   docker buildx imagetools inspect node:26-alpine3.24 | grep Digest
 #   docker buildx imagetools inspect alpine:3.24        | grep Digest
-# Digests taken 2026-11-18 (manifest lists — multi-arch safe; the base is Node
-# 26.13.1). The base and the helper stages share one alpine release. The
+# Digests taken 2026-12-20 (manifest lists — multi-arch safe; the base is Node
+# 26.15.1). The base and the helper stages share one alpine release. The
 # `landlock-dl` stage alone stays on the 2026-09-24 alpine digest: its output
 # `nrs-sandboxer` is byte-pinned per architecture in
 # `packages/cli/native/manifest.json`, so its base moves only together with
 # that manifest (`node packages/cli/scripts/native.mjs collect`).
-FROM node:26-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS base
+FROM node:26-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS base
 # pnpm at EXACTLY the version the repo pins (root package.json `packageManager`;
 # packages/package-system/test/packagingDrift.test.ts holds the two equal).
 # Node 25+ ships no corepack, and the runner inherits this binary, so a pnpm call

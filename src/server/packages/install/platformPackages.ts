@@ -61,7 +61,7 @@
  * rows come from boot memory); `request` = the fetcher's cost (`fetchSource.ts`)
  * plus one `npm install --package-lock-only` child when the package has
  * dependencies, one attestation read (registry), two `tar` children, one
- * manifest parse, the allow-list file; `approve` = one unpack, one npm child
+ * manifest parse and its in-memory validation, the allow-list file; `approve` = one unpack, one npm child
  * when the package has dependencies, one metadata-only validation (one
  * manifest read and one directory walk), one lock parse, two hashes of the
  * package's own tree (staged and placed) — never another package's. Nothing
@@ -72,20 +72,20 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { INSTALL_RECORD_FILE_VERSION, INSTALL_STATE_TABLE, installScopeKey, type InstallScope, installStateOutcome, LINKED_SOURCE_KINDS, parseInstallRecordFile, parseInstallSource, providedFeatureIds, serializeInstallRecordFile, validateInstallSource } from '@neuralis/package-system/contracts';
-import type { HostPorts, InstallMarketplace, InstallRecord, InstallRecordFile, InstallScopeLevel, InstallSource, InstallState, PackageDefinition, SessionContext } from '@neuralis/package-system/contracts';
+import type { HostPorts, InstallMarketplace, InstallRecord, InstallRecordFile, InstallScopeLevel, InstallSource, InstallState, PackageDefinition, PackageRename, SessionContext } from '@neuralis/package-system/contracts';
 import { installRecordPath, pluginCacheDir, sanitizePackageId } from '@neuralis/package-system/paths';
 import { HOST_PACKAGE_ID } from '../../host/builtinSlots';
 import type { AuditAction } from '../../store/AuditStore';
 import { defaultGrantedFeatures, recordBuiltinAddition, recordBuiltinRemoval } from '../builtinGrantChangesRecord';
 import { createDeclarativeLane, type DeclarativeLaneDeps, type HeldInstalledRoots } from './declarativePackages';
 import { originOrRefuse, placeStoreTree, removeStoreFolder, reservedInstallNames, storeDirFor, sweepStoreFolder } from './installIdentity';
-import { blankSummary, createPackageJudge, IMAGE_STATES, shippedWithHost, type NpmPackManifest } from './judgePackage';
+import { blankSummary, createPackageJudge, IMAGE_STATES, shippedWithHost, surfaceNamesOf, tarballManifest, type NpmPackManifest } from './judgePackage';
 import { createSourceFetcher, extractTarGz, FetchRefusal, uploadFilename, type SourceFetcherDeps } from './fetchSource';
 import { createMarketplaces } from './marketplaces';
 import { linkedFolderNotice } from './linkedPackages';
 import { linkSharedPeers, sharedPeers } from './peerLinks';
 import { createUploadStore, originView, uploadSource, type UploadLimits } from './uploadStore';
-import { auditVia, callerOf, installedByOf, needsPerson, ownReach, pendingCeilingRefusal, requestDismissable, requestPreviewable, requestQueue, requestScope, requestVisible, rightsOf, visibleRows, type InstallAuthorize } from './pendingScope';
+import { auditVia, callerOf, installedByOf, needsPerson, ownReach, pendingCeilingRefusal, requestDismissable, requestPreviewable, requestQueue, requestScope, requestVisible, rightsOf, visibleRows, type InstallAuthorize, type StoredPackageRequest } from './pendingScope';
 import { askedLinkReport, createRequestPreview, platformLinks, type StagedLinkReport } from './stagedTree';
 import { packageContentHashOf } from './runtimeIntegrity';
 import { dependencyManifestOf, npmFailureText, readRecordedPrivateScopes, sha512Integrity, tarballEntries, tarballText, type NpmRunner } from './npm';
@@ -119,7 +119,7 @@ export class PlatformPackageError extends Error {
 }
 
 /** What this lane writes to the audit trail — members of `AuditAction`, so an unlisted tag does not compile. */
-export type PlatformPackageAuditAction = Extract<AuditAction, 'package.install' | 'package.update' | 'package.uninstall' | 'package.request' | 'package.request_dismissed' | 'package.restart' | 'package.marketplace'>;
+export type PlatformPackageAuditAction = Extract<AuditAction, 'package.install' | 'package.update' | 'package.rename' | 'package.uninstall' | 'package.request' | 'package.request_dismissed' | 'package.restart' | 'package.marketplace'>;
 
 export type PlatformPackagesDeps = {
   appRoot: string;
@@ -169,8 +169,8 @@ export type PlatformPackagesDeps = {
   runnersSupported: boolean;
   /** The running runtime's package runners: a project, user or agent code row starts (or is replaced) live, and a removal drains its runner first. Unset: nothing runs live. */
   hosted?: { add: (row: InstallRecord) => Promise<void>; remove: (row: InstallRecord) => Promise<void> };
-  /** A declarative row changed: the package engine re-derives its roots (`projectPackages.ts`). */
-  declarativeChanged?: () => void;
+  /** Declarative rows changed: the package engine re-derives the roots of every project they reach (`projectPackages.ts`); resolves once all have, with the projects that failed. */
+  declarativeChanged?: (rows: readonly InstallRecord[]) => Promise<string[]>;
   /** What the running package engine holds of the installed roots (`projectPackages.ts`); unset: nothing activated. */
   heldInstalledRoots?: () => Promise<HeldInstalledRoots>;
   audit: (event: { action: PlatformPackageAuditAction; userId: string; target?: string; details?: Record<string, unknown> }) => void;
@@ -185,7 +185,7 @@ export type PlatformPackagesDeps = {
 
 type LockFile = { packages?: Record<string, { version?: string; integrity?: string; resolved?: string }> };
 
-type StoredRequest = PlatformPackageRequest & { spec?: string; artifact?: string };
+type StoredRequest = StoredPackageRequest & { spec?: string; artifact?: string };
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
@@ -379,16 +379,35 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
     } catch {
       return;
     }
-    for (const name of names) if (REQUEST_ID.test(name) && !live.has(name)) await rm(join(requestsRoot, name), { recursive: true, force: true });
+    for (const name of names) {
+      if (!REQUEST_ID.test(name) || live.has(name)) continue;
+      await rm(join(requestsRoot, name), { recursive: true, force: true });
+      surfaceNames.delete(name);
+    }
   };
 
+  /**
+   * The surfaces a pending request ships, by name, read from its own `package.tgz` the first time it is shown and
+   * held per request id until it is approved, dismissed or expires (the stored summary keeps the count only).
+   */
+  const surfaceNames = new Map<string, string[]>();
+  const surfaceNamesOfRequest = (stored: StoredRequest): string[] => {
+    if (stored.summary.surfaces === 0 || stored.artifact !== 'package.tgz') return [];
+    const held = surfaceNames.get(stored.id);
+    if (held) return held;
+    const read = tarballManifest(tar, join(requestsRoot, stored.id, 'package.tgz'));
+    if (!read) deps.log('request surfaces not read: its package.tgz is missing or unreadable', { requestId: stored.id, packageId: stored.summary.id });
+    const names = read ? surfaceNamesOf((read.manifest as { neuralis?: Partial<PackageDefinition> }).neuralis) : [];
+    surfaceNames.set(stored.id, names);
+    return names;
+  };
   /** A request as `viewer` sees it (an upload's folder path is its asker's alone). */
   const publicRequest = (stored: StoredRequest, viewer = stored.requestedBy): PlatformPackageRequest => ({
-    id: stored.id, action: stored.action, summary: { ...stored.summary, source: originView(stored.summary.source, viewer) }, requestedBy: stored.requestedBy,
-    via: stored.via, ...(stored.agent ? { agent: stored.agent } : {}), requestedAt: stored.requestedAt,
+    id: stored.id, action: stored.action, summary: { ...stored.summary, source: originView(stored.summary.source, viewer) }, surfaceNames: surfaceNamesOfRequest(stored),
+    requestedBy: stored.requestedBy, via: stored.via, ...(stored.agent ? { agent: stored.agent } : {}), requestedAt: stored.requestedAt,
   });
   const declarative = createDeclarativeLane({ ...deps, requestsRoot, readRecord, writeRecord, recordedPrivateScopes, now, reservedNames: () => reservedInstallNames([...deps.activeIds, ...deps.hostLines, HOST_PACKAGE_ID]), caps: () => ({ maxBytes: deps.fetchMaxBytes(), maxFiles: deps.fetchMaxFiles() }),
-    writeRequest: (dir, stored) => writeJson(join(dir, 'request.json'), stored), refuse: (status, code, message) => new PlatformPackageError(status, code, message), changed: deps.declarativeChanged ?? (() => undefined) });
+    writeRequest: (dir, stored) => writeJson(join(dir, 'request.json'), stored), refuse: (status, code, message) => new PlatformPackageError(status, code, message), changed: deps.declarativeChanged ?? (() => Promise.resolve([])) });
 
   const refuse = (status: number, code: string, message: string): PlatformPackageError => new PlatformPackageError(status, code, message);
   const marketplaces = createMarketplaces({ ...deps, fetchSource, readRecord, refuse, serial, now, bindScope: (caller, level) => declarative.bindScope(caller, level) });
@@ -425,7 +444,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
     unpack: (tgz, dest) => extractTarGz(tgz, dest, { maxBytes: deps.fetchMaxBytes(), maxFiles: deps.fetchMaxFiles() }) });
 
   /** Fetch a source into a new request, judge it, keep only `package.tgz` and `request.json`. */
-  const stage = async (caller: SessionContext, label: ReturnType<typeof callerOf>, source: InstallSource, upload?: Parameters<typeof fetchSource>[2], want?: { scope?: InstallScopeLevel; for?: string[]; name?: string; marketplace?: InstallMarketplace; notice?: string }, askedLinks?: StagedLinkReport): Promise<PlatformPackageRequest> => {
+  const stage = async (caller: SessionContext, label: ReturnType<typeof callerOf>, source: InstallSource, upload?: Parameters<typeof fetchSource>[2], want?: { scope?: InstallScopeLevel; for?: string[]; name?: string; marketplace?: InstallMarketplace; notice?: string; renamed?: { from: string } }, askedLinks?: StagedLinkReport): Promise<PlatformPackageRequest> => {
     const { id, dir } = await newRequestDir();
     try {
       let fetched;
@@ -437,7 +456,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
       }
       const lane = await declarative.intake(caller, label, { id, dir, source, fetched, want, askedLinks });
       if ('request' in lane) return lane.request;
-      const judged = await judge(lane.tgz, source, fetched.pin);
+      const judged = await judge(lane.tgz, source, fetched.pin, lane.scope ? { runner: true } : undefined);
       const scope = lane.scope;
       const file = await readRecord();
       refuseCodeName(file, judged.summary.id, scope);
@@ -461,7 +480,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
       // The staging keeps the approved bytes only: a fetched tree is dropped once it is packed.
       for (const name of await readdir(dir)) if (name !== 'package.tgz') await rm(join(dir, name), { recursive: true, force: true });
       await writeJson(join(dir, 'request.json'), stored);
-      deps.audit({ action: 'package.request', userId: caller.userId, target: summary.id, details: { version: summary.version, integrity: summary.integrity, source: source.source, ...summary.pin, provenance, requestId: id, ...(scope ? { scope: scope.level } : {}), ...auditVia(label) } });
+      deps.audit({ action: 'package.request', userId: caller.userId, target: summary.id, details: { kind: 'code', version: summary.version, integrity: summary.integrity, source: source.source, ...summary.pin, provenance, requestId: id, ...(scope ? { scope: scope.level } : {}), ...auditVia(label) } });
       return publicRequest(stored);
     } catch (err) {
       await rm(dir, { recursive: true, force: true });
@@ -476,7 +495,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
     const summary: PlatformPackageSummary = { ...blankSummary(source.package, source.version ?? 'latest', source, {}), imagePending: true, ...(prior ? { replaces: prior.pin?.version ?? prior.state } : {}), provenance: 'none' };
     const stored: StoredRequest = { id, action: 'install', summary, requestedBy: caller.userId, ...label, requestedAt: now().toISOString() };
     await writeJson(join(dir, 'request.json'), stored);
-    deps.audit({ action: 'package.request', userId: caller.userId, target: summary.id, details: { version: summary.version, source: 'npm', imagePending: true, requestId: id, ...auditVia(label) } });
+    deps.audit({ action: 'package.request', userId: caller.userId, target: summary.id, details: { kind: 'code', version: summary.version, source: 'npm', imagePending: true, requestId: id, ...auditVia(label) } });
     return publicRequest(stored);
   };
 
@@ -580,7 +599,22 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
       }
       // The folder an update replaced goes with the old row, AFTER the record: one that will not go is a notice.
       // A scoped row runs live: its runner drains, then the next call starts on the new tree — before the old folder goes.
-      if (scope) await deps.hosted?.add(row);
+      // A runner that refuses the row leaves the record, the folder and the runtime as they were.
+      if (scope) {
+        try {
+          await deps.hosted?.add(row);
+        } catch (err) {
+          const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+          deps.log('runner refused a scoped package', { packageId: summary.id, error: message(err) });
+          await writeRecord(record).catch((e: unknown) => deps.log('runtime package record not restored', { packageId: summary.id, error: message(e) }));
+          await (prior ? deps.hosted?.add(prior) : deps.hosted?.remove(row))?.catch((e: unknown) => deps.log('runner row not restored', { packageId: summary.id, error: message(e) }));
+          if (placed && dir !== prior?.dir) await removeStoreFolder(deps.home, dir).catch((e: unknown) => deps.log('refused store folder not removed', { packageId: summary.id, error: message(e) }));
+          // The runner's own refusal (the definition) is the approver's to read; a filesystem error names a host path: its code only.
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          const reason = typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `(${code}) — the host log has the rest` : message(err);
+          throw refused(422, 'runner_refused', `${summary.id} could not start in its runner: ${reason}`);
+        }
+      }
       const notice = prior?.dir && prior.dir !== dir && !next.packages.some((r) => r.dir === prior.dir) ? await sweepStoreFolder(deps.home, prior.dir, deps.log) : undefined;
       if (!scope) await recordBuiltinAddition(deps.appRoot, summary.id, now());
       deps.audit({
@@ -609,7 +643,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
     if (scope) await deps.hosted?.remove(gone);
     const outcome = installStateOutcome(gone, 'remove')!;
     const audit = (details: Record<string, unknown>): void =>
-      deps.audit({ action: 'package.uninstall', userId: caller.userId, target: id, details: { version: stored.summary.version, state: gone.state, requestId: stored.id, ...details, ...auditVia(label) } });
+      deps.audit({ action: 'package.uninstall', userId: caller.userId, target: id, details: { kind: 'code', version: stored.summary.version, state: gone.state, requestId: stored.id, ...details, ...auditVia(label) } });
     // The image still brings it: the row says so until the next image build drops it; its own folder goes.
     const changed: InstallRecord = { ...gone, state: outcome.next as InstallState };
     if (outcome.bytes === 'delete') delete changed.dir;
@@ -752,7 +786,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
           };
           const stored: StoredRequest = { id: reqId, action: 'remove', summary, requestedBy: caller.userId, ...label, requestedAt: now().toISOString() };
           await writeJson(join(dir, 'request.json'), stored);
-          deps.audit({ action: 'package.request', userId: caller.userId, target: id, details: { remove: true, requestId: reqId, ...auditVia(label) } });
+          deps.audit({ action: 'package.request', userId: caller.userId, target: id, details: { remove: true, kind: 'code', requestId: reqId, ...auditVia(label) } });
           return publicRequest(stored);
         }
         if ('upload' in ask) {
@@ -789,7 +823,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
       });
     },
 
-    approve(caller, requestId, via) {
+    approve(caller, requestId, via, rename) {
       return serial(async () => {
         // Resolved first, in the caller's view, then the scope's right, then the channel: a platform code package, one with an install
         // script, or one for every project is a person's, whatever an agent's role grants (a person's own CLI login is agent-bound, still a person's).
@@ -802,12 +836,13 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
         const removing = !live && stored.action === 'remove' ? codeRows(await readRecord()).get(stored.summary.id) : undefined;
         // `live`: a declarative row, or a code row of a project, user or agent (its runner) — no restart either way.
         const declarativeRow = live !== undefined && stored.summary.kind !== 'code';
-        const done: { packageId: string; version: string; notice?: string } = declarativeRow ? await declarative.approve(caller, stored, label) : stored.action === 'remove' ? await remove(caller, stored, label) : await install(caller, stored, label);
+        const done: { packageId: string; version: string; notice?: string; renamed?: PackageRename } = declarativeRow ? await declarative.approve(caller, stored, label, rename) : stored.action === 'remove' ? await remove(caller, stored, label) : await install(caller, stored, label);
         await rm(join(requestsRoot, requestId), { recursive: true, force: true });
+        surfaceNames.delete(requestId);
         const row = live ? undefined : codeRows(await readRecord()).get(done.packageId);
         const nothingToUnload = removing?.state === 'image-pending';
         const activation = live || nothingToUnload ? 'live' as const : row && (row.state === 'image-pending' || IMAGE_STATES.has(row.state)) ? 'rebuild' as const : 'restart' as const;
-        return { action: stored.action, packageId: done.packageId, version: done.version, restartRequired: activation === 'restart', activation, ...(done.notice ? { notice: done.notice } : {}) };
+        return { action: stored.action, packageId: done.packageId, version: done.version, restartRequired: activation === 'restart', activation, ...(done.notice ? { notice: done.notice } : {}), ...(done.renamed ? { renamed: done.renamed } : {}) };
       });
     },
 
@@ -820,6 +855,7 @@ export function createPlatformPackages(deps: PlatformPackagesDeps): PlatformPack
         const stored = await visibleRequest(caller, requestId, requestDismissable).catch(() => null);
         if (!stored) return false;
         await rm(join(requestsRoot, requestId), { recursive: true, force: true });
+        surfaceNames.delete(requestId);
         deps.audit({ action: 'package.request_dismissed', userId: caller.userId, target: stored.summary.id, details: { requestId, ...auditVia(callerOf(caller, via)) } });
         return true;
       });

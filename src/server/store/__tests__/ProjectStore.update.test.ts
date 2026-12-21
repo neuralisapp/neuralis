@@ -29,7 +29,7 @@ vi.mock('../../config/env', () => ({
 // fixture, not its subject — the id choice is.
 vi.mock('../../projects/projectInit', () => ({ initProjectDirectory: vi.fn() }));
 
-const { updateProject, getProjectById, createProject, markProjectIdPurged, ProjectUpdateError, removeDeletedPackageReferences } = await import('../ProjectStore');
+const { updateProject, getProjectById, createProject, markProjectIdPurged, ProjectUpdateError, removeDeletedPackageReferences, renamePackageKeys } = await import('../ProjectStore');
 const { updateUser } = await import('../UserStore');
 import type { ProjectRecord } from '../projectTypes';
 
@@ -333,6 +333,40 @@ describe('confirmed package deletion', () => {
     expect(record.appliedPackageGrants).toEqual({ [sibling]: '1' });
     await removeDeletedPackageReferences('identity-delete', gone, new Set());
     expect(await readFile(join(appRoot, 'projects', 'identity-delete.json'), 'utf-8')).toBe(first);
+  });
+});
+
+describe('an approved catalogue rename', () => {
+  it('copy puts every map\'s old value on the new id and keeps the old; drop removes the old, keeping a value already on the new id; another package is untouched; nothing to move writes nothing', async () => {
+    const old = 'old@cat?project=identity-rename&scope=project';
+    const next = 'new@cat?project=identity-rename&scope=project';
+    const other = 'other@cat?project=identity-rename&scope=project';
+    await seed('identity-rename', { packageTrust: { [old]: 'trusted', [other]: 'trusted' }, packageAccessFeature: { [old]: 'gate' }, appliedPackageGrants: { [old]: '1' },
+      packageGrantFeatures: { [old]: { member: ['x'] } }, packages: { [old]: { config: { region: 'eu' } } } } as never);
+    await renamePackageKeys('identity-rename', old, next, 'copy');
+    const copied = await readOnDisk('identity-rename') as ProjectRecord & { packages: Record<string, unknown> };
+    expect(copied.packageTrust).toEqual({ [old]: 'trusted', [other]: 'trusted', [next]: 'trusted' });
+    expect(copied.packages).toEqual({ [old]: { config: { region: 'eu' } }, [next]: { config: { region: 'eu' } } });
+    await renamePackageKeys('identity-rename', old, next, 'drop');
+    const dropped = await readOnDisk('identity-rename') as ProjectRecord & { packages: Record<string, unknown> };
+    expect(dropped.packageTrust).toEqual({ [other]: 'trusted', [next]: 'trusted' });
+    expect(dropped.packageAccessFeature).toEqual({ [next]: 'gate' });
+    expect(dropped.appliedPackageGrants).toEqual({ [next]: '1' });
+    expect(dropped.packageGrantFeatures).toEqual({ [next]: { member: ['x'] } });
+    expect(dropped.packages).toEqual({ [next]: { config: { region: 'eu' } } });
+    const bytes = await readFile(join(appRoot, 'projects', 'identity-rename.json'), 'utf-8');
+    await renamePackageKeys('identity-rename', old, next, 'drop');
+    expect(await readFile(join(appRoot, 'projects', 'identity-rename.json'), 'utf-8')).toBe(bytes);
+    // A value the new id already holds is kept by both phases: the old one never overwrites it.
+    const held = 'new@cat?project=identity-rename-held&scope=project';
+    const was = 'old@cat?project=identity-rename-held&scope=project';
+    await seed('identity-rename-held', { packageAccessFeature: { [was]: 'old-gate', [held]: 'new-gate' }, packageTrust: { [was]: 'trusted', [held]: 'untrusted' } } as never);
+    await renamePackageKeys('identity-rename-held', was, held, 'copy');
+    expect((await readOnDisk('identity-rename-held')).packageAccessFeature).toEqual({ [was]: 'old-gate', [held]: 'new-gate' });
+    expect((await readOnDisk('identity-rename-held')).packageTrust).toEqual({ [was]: 'trusted', [held]: 'untrusted' });
+    await renamePackageKeys('identity-rename-held', was, held, 'drop');
+    expect((await readOnDisk('identity-rename-held')).packageAccessFeature).toEqual({ [held]: 'new-gate' });
+    expect((await readOnDisk('identity-rename-held')).packageTrust).toEqual({ [held]: 'untrusted' });
   });
 });
 

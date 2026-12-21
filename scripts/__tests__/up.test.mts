@@ -272,7 +272,7 @@ describe('up --foreground: the start, the ready line, the stop', () => {
       NEURALIS_INTERNAL_API_BASE: `http://127.0.0.1:${w.ports[0]}`,
       // The shim in bin/ runs node on the CLI's dist: a confined shell reaches all three, or `neuralis` is EACCES.
       NEURALIS_TOOLCHAIN_ROOT: `${w.resources}/bin:${w.resources}/node/bin:${w.resources}/cli/dist`,
-      PATH: `${w.resources}/bin:${w.resources}/node/bin:/usr/bin:/bin`,
+      PATH: `${w.resources}/bin:${w.resources}/node/bin:/usr/bin:/bin:/usr/local/bin`,
       NODE_ENV: 'production',
       NEURALIS_SUPERVISOR: 'ipc',
     });
@@ -1025,10 +1025,10 @@ describe('one bundle layout, an authored environment per OS', () => {
   };
   const env = (platform: NodeJS.Platform, res = '/r') => hostChildEnv({ config: config(), home: '/h', resources: res, instanceId: 'i', helper: null, parent, platform });
 
-  it('Linux: the PATH and toolchain roots of the kernel layout, `:`-joined, nothing of the login env — unchanged', () => {
+  it('Linux: the PATH and toolchain roots of the kernel layout, `:`-joined, nothing of the login env', () => {
     const l = bundleLayout('/r', 'linux');
     const linux = env('linux');
-    expect(linux.PATH).toBe(`${l.binDir}:${l.nodeBinDir}:/usr/bin:/bin`);
+    expect(linux.PATH).toBe(`${l.binDir}:${l.nodeBinDir}:/usr/bin:/bin:/usr/local/bin`);
     expect(linux.NEURALIS_TOOLCHAIN_ROOT).toBe(l.toolchainRoots.join(':'));
     expect(linux).not.toHaveProperty('SystemRoot');
     expect(linux.AWS_SECRET_ACCESS_KEY).toBeUndefined();
@@ -1057,8 +1057,8 @@ describe('one bundle layout, an authored environment per OS', () => {
     expect(mac.PATH!.split(':')).toEqual([join('/r', 'bin'), join('/r', 'node', 'bin'), '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/usr/local/bin', '/opt/homebrew/bin', '/Applications/Docker.app/Contents/Resources/bin', '/home/op/.docker/bin']);
     expect(mac).not.toHaveProperty('SystemRoot');
     expect(authoredBaseEnv('darwin', {})).toEqual({ PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin' });
-    // Paired control: Linux gets none of the macOS folders.
-    expect(authoredBaseEnv('linux', parent)).toEqual({ PATH: '/usr/bin:/bin' });
+    // Paired control: Linux gets none of the macOS-only folders.
+    expect(authoredBaseEnv('linux', parent)).toEqual({ PATH: '/usr/bin:/bin:/usr/local/bin' });
   });
 
   it('a binary Qdrant is never stopped by its recorded pid on Windows — named, nothing signalled', async () => {

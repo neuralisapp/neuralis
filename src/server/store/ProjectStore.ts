@@ -880,3 +880,31 @@ export async function removeDeletedPackageReferences(projectId: string, packageI
       packageCallApprovals: Object.keys(packageCallApprovals).length > 0 ? packageCallApprovals : undefined, updatedAt: nowISO() };
   });
 }
+
+/** The record's maps keyed by a package's running id — the ones a catalogue rename moves. */
+const PACKAGE_KEYED_PROJECT_MAPS = ['packageTrust', 'packageAccessFeature', 'appliedPackageGrants', 'packageGrantFeatures', 'packages'] as const;
+
+/**
+ * An approved catalogue rename moves the project's settings of one package
+ * row from its old running id to its new one: `copy` (before the record write)
+ * puts the old key's value on the new key and keeps the old; `drop` (after the
+ * reload) does the same and removes the old key. A value the new key already
+ * holds is kept — never overwritten by the old one. One locked write; nothing
+ * when the record holds no old key.
+ */
+export async function renamePackageKeys(projectId: string, from: string, to: string, phase: 'copy' | 'drop'): Promise<void> {
+  await mutateProject(projectId, (project) => {
+    const next: ProjectRecord = { ...project };
+    let changed = false;
+    for (const field of PACKAGE_KEYED_PROJECT_MAPS) {
+      const map = project[field] as Record<string, unknown> | undefined;
+      if (!map || !(from in map)) continue;
+      const moved: Record<string, unknown> = { ...map };
+      if (moved[to] === undefined) Object.defineProperty(moved, to, { value: map[from], enumerable: true, writable: true, configurable: true });
+      if (phase === 'drop') delete moved[from];
+      (next as Record<string, unknown>)[field] = moved;
+      changed = true;
+    }
+    return changed ? { ...next, updatedAt: nowISO() } : undefined;
+  });
+}

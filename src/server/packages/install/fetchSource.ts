@@ -37,8 +37,9 @@
  * scheme are ARGUMENTS: the production values are the kernel's floor and
  * `https`; a test passes a local fixture's. Never an environment switch.
  *
- * Cost per fetch: git — three git children (ls-remote, fetch, ls-tree) and one
- * `cat-file --batch`, the tree held once in memory while it is written; archive
+ * Cost per fetch: git — the program looked up (`resolveGitBinary`, one `stat`
+ * per candidate folder; none found ⇒ `503 git_unavailable` before any network),
+ * three git children (ls-remote, fetch, ls-tree) and one `cat-file --batch`, the tree held once in memory while it is written; archive
  * — one HTTP fetch held in memory (capped) and one in-memory unpack (inflated off
  * the event loop, a loop turn after every entry: measured on a 100 MB, 2 000-entry
  * archive, the longest stall went from ≈ 550 ms to ≈ 65 ms); every kind
@@ -59,7 +60,7 @@ import { pipeline as connect, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import type { InstallSource } from '@neuralis/package-system/contracts';
-import { authoredBaseEnv, gitNullDevice, hardeningConfig, noGlobalFilesConfig, sanitizedGitEnv } from '@neuralis/package-system/paths';
+import { authoredBaseEnv, gitNullDevice, hardeningConfig, noGlobalFilesConfig, resolveGitBinary, sanitizedGitEnv } from '@neuralis/package-system/paths';
 import { getDefaultOutboundPolicy, resolveAndValidateTarget, safeFetchBytes } from '@neuralis/package-system/web-common';
 import { npmFailureText, sha512Integrity, type NpmRunner } from './npm';
 import { stageFolder } from './linkedPackages';
@@ -91,7 +92,8 @@ export type SourceFetcherDeps = {
   fetchBytes?: (url: string, opts: { maxBytes: number; timeoutMs: number }) => Promise<FetchedBytes>;
   /** git's transport (production: `https`; a local fixture serves `http`). */
   gitScheme?: 'https' | 'http';
-  gitBinary?: string;
+  /** The git a fetch runs, asked at each git fetch; null: this host has none (production: `resolveGitBinary` over the host's environment). */
+  gitBinary?: () => string | null;
 };
 
 /** What one fetch staged: the packed tarball, the pin of what was fetched, and (npm) the registry and spec. */
@@ -409,6 +411,8 @@ export function gitChildEnv(home: string, parent: Readonly<Record<string, string
   return env;
 }
 
+const GIT_UNAVAILABLE = 'This host has no git, so it cannot fetch a package from a git address. Install Git, then try again.';
+
 /**
  * The `-c` settings of every git call of an install, on top of the kernel's
  * hardening: one transport scheme (submodule and alternate URLs included), no
@@ -520,7 +524,7 @@ export function createSourceFetcher(deps: SourceFetcherDeps): (source: InstallSo
   const resolveTarget = deps.resolveTarget ?? productionResolve;
   const fetchBytes = deps.fetchBytes ?? productionFetchBytes;
   const scheme = deps.gitScheme ?? 'https';
-  const git = deps.gitBinary ?? 'git';
+  const gitBinary = deps.gitBinary ?? ((): string | null => resolveGitBinary(process.platform, process.env, existsSync));
   const requireNpm = (): NpmRunner => {
     if (!deps.npm) throw new FetchRefusal(503, 'npm_unavailable', 'This host\'s Node.js ships no npm, so it cannot install packages while it runs.');
     return deps.npm;
@@ -544,6 +548,8 @@ export function createSourceFetcher(deps: SourceFetcherDeps): (source: InstallSo
   };
 
   const fetchGit = async (source: Extract<InstallSource, { source: 'github' | 'url' | 'git-subdir' }>, dir: string): Promise<FetchedSource> => {
+    const git = gitBinary();
+    if (git === null) throw new FetchRefusal(503, 'git_unavailable', GIT_UNAVAILABLE);
     const url = source.source === 'github' ? `https://github.com/${source.repo}.git` : source.url;
     const wire = scheme === 'https' ? url : url.replace(/^https:/, `${scheme}:`);
     let target: ResolvedAddress;
@@ -565,6 +571,8 @@ export function createSourceFetcher(deps: SourceFetcherDeps): (source: InstallSo
         if (/returned error: 30[12378]/.test(run.stderr)) throw new FetchRefusal(422, 'git_redirect', 'The git address redirects elsewhere; this host does not follow a redirect — name the address it redirects to.');
         if (run.stderr === 'OUTPUT_TOO_LARGE') throw new FetchRefusal(413, 'archive_too_large', 'The repository is larger than this host fetches (the "Package Fetch Max (MB)" setting).');
         if (run.timedOut) throw new FetchRefusal(504, 'git_failed', 'git did not finish within the install timeout.');
+        // The program found a moment ago is gone (uninstalled mid-fetch): the same refusal as none at all.
+        if (run.code === null && /\bENOENT\b/.test(run.stderr)) throw new FetchRefusal(503, 'git_unavailable', GIT_UNAVAILABLE);
         throw gitFailure(run.stderr, url, source.ref);
       };
       await call(['init', '-q', '--template=', repo]);

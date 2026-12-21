@@ -155,6 +155,7 @@ export async function applyHostedRow(row: InstallRecord, present: boolean): Prom
     const manifest = tree ? hostedRowManifest(tree) : undefined;
     if (row.scope.level === 'project' && manifest) await getPackageRuntimeManager().revokePackageGrants(row.scope.projectId, row.name, manifest);
     await dropPackageRow(row.scope.projectId, hostedRowId(scoped));
+    getPackageRuntimeManager().invalidateRuntime('package-uninstall', [row.name]);
     return;
   }
   const hosted = tree ? await hostedRowOf(row, tree) : null;
@@ -162,6 +163,8 @@ export async function applyHostedRow(row: InstallRecord, present: boolean): Prom
   setHostedRuntimeRow(row.name, key, row);
   await runtime.hosted.add(hosted);
   if (row.scope.level === 'project') await getPackageRuntimeManager().applyPackageGrants(row.scope.projectId, row.name, hosted.manifest);
+  // Every open workspace refetches its snapshot: the dock shows the app without a reload.
+  getPackageRuntimeManager().invalidateRuntime('package-install', [row.name]);
 }
 
 /** The configured registry, when it is a URL the install may use: https, or http on loopback; never with credentials. */
@@ -376,7 +379,7 @@ export function createHostPlatformPackages(input: {
     scopeCeilings: () => ({ pending: number('packagePendingPerUserMax'), installed: number('packageInstalledPerScopeMax'), installedBytes: number('packageInstalledPerScopeMaxMb') * 1024 * 1024, hostPending: number('packagePendingMax') }),
     audit: input.audit,
     // Loaded at the call: the package engine's module reaches the runtime this one is built for.
-    declarativeChanged: () => { import('../projectPackages').then((m) => m.onInstalledPackagesChanged(), (err: unknown) => getLogger().child('platform-packages').warn('Installed package roots not re-derived', { error: String(err) })); },
+    declarativeChanged: (rows) => import('../projectPackages').then((m) => m.onInstalledPackagesChanged(rows)),
     heldInstalledRoots: () => import('../projectPackages').then((m) => m.heldInstalledRoots()),
     log: (message, meta) => getLogger().child('platform-packages').warn(message, meta),
     restartMode: process.env[SUPERVISOR_ENV] !== undefined ? 'supervised' : detectDocker(process.env) ? 'docker' : 'manual',

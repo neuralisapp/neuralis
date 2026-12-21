@@ -307,6 +307,12 @@ export type WorkspaceStore = {
    */
   refreshProjects: () => Promise<void>;
   /**
+   * Re-read the active project's agent LIST only (an `agents` hub frame, a
+   * `project` frame, a package's `reloadAgents()`): never `loading`, the layout
+   * stays, the active agent stays while it exists — else the first one.
+   */
+  refreshAgents: () => Promise<void>;
+  /**
    * Load again what the host did not answer (`unavailable`): the project list
    * through `bootstrap()`, an agent list alone through `selectProject` (the
    * narrow agent re-read that keeps the layout). A no-op after a success, a
@@ -983,6 +989,36 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
       return;
     }
     set((s) => projectListState(projects, s.projectStateById));
+  },
+
+  async refreshAgents() {
+    const projectId = get().session.projectId;
+    if (!projectId) return;
+    let agents: WorkspaceAgentRecord[];
+    try {
+      agents = await apiListAgents(projectId);
+    } catch (error) {
+      // A missed refresh keeps the last good list; the next frame retries.
+      console.warn('[workspace] agent list refresh failed', error);
+      return;
+    }
+    // The user switched projects while this read was in flight.
+    if (get().session.projectId !== projectId) return;
+    set((s) => {
+      const byId: Record<string, WorkspaceAgentRecord> = {};
+      const ids: string[] = [];
+      for (const a of agents) { byId[a.id] = a; ids.push(a.id); }
+      const kept = s.session.agentId && byId[s.session.agentId] ? s.session.agentId : null;
+      const agentId = kept ?? ids[0] ?? null;
+      const list = { agents: { byId, ids, status: 'success' as const, error: null } };
+      if (agentId === s.session.agentId) return list;
+      return {
+        ...list,
+        session: { ...s.session, agentId },
+        runtimeByAgentId: seedActiveRuntime(s, projectId, agentId),
+        projectStateById: { ...s.projectStateById, [projectId]: { ...s.projectStateById[projectId], lastAgentId: agentId } },
+      };
+    });
   },
 
   async reloadUnavailable() {

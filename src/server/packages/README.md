@@ -71,8 +71,11 @@ trust-escalation guard):
    service's `subscribePackageSourceRoots`, armed at the first activation), and an
    activated or activating project re-derives its flagged roots and applies only
    the difference — a new root is scanned, a removed, unflagged or disabled one is
-   dropped, an unchanged set costs one listing and no scan. Rescan re-derives
-   first, too. The host opens NO watcher: a change inside a stored package folder
+   dropped, an unchanged set costs one listing and no scan. Each signal names its
+   source, and only that source's detected roots are re-read — never an installed
+   root, which arrives on the installer path (`Package roots re-read {projectId,
+   source, rescanned, roots_ms, rescan_ms, sync_ms}` at info). Rescan re-derives
+   first, too, and hashes every installed tree again. The host opens NO watcher: a change inside a stored package folder
    reaches it from brain-core's sync watch of that source (the detector's folder
    signal, `subscribePackageSourceRoots`' `touched = { source, folder }`, one per
    folder per 500 ms burst, every folder on an overflow), and only that folder's
@@ -412,7 +415,9 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   read by the route's reader with the ASKING session — admin's `readPackageUri.ts` — and staged as
   a tree like an archive), an upload; the kernel's `parseInstallSource` reads the string form — and
   stages it through ONE fetcher (`install/fetchSource.ts`) WITHOUT
-  running any of its code: `npm pack --ignore-scripts` for a registry name; git through the
+  running any of its code: `npm pack --ignore-scripts` for a registry name; git — the program looked up at each
+  git fetch (Windows: Git for Windows' `cmd\git.exe` where `ProgramFiles` or `LOCALAPPDATA\Programs`
+  names it, then the host's PATH; elsewhere the PATH), none found ⇒ `503 git_unavailable` — through the
   kernel's child environment (no inherited credential helper, no redirect, the resolved address
   pinned, a ref resolved to its commit, submodules skipped); an archive through the SSRF-safe
   fetch, its tar or zip (`install/zipReader.ts`) read in-process — inflated on zlib's thread pool, the
@@ -477,7 +482,8 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   cover, a shipped lock or shrinkwrap), the approver's list IS the installed set, and the result
   moves into the package's `node_modules`, npm's `.bin` links with it (`npm install --omit=dev --ignore-scripts`; skipped
   when it has none). A dependency spec naming a folder or a `git+file:` repository on this machine
-  is refused at the ask (`local_dependency`), a shipped `node_modules` entry it does not bundle beside the same
+  is refused at the ask (`local_dependency`), and so is a manifest the runtime's own manifest check would
+  refuse (`refused_by_validator` — a credential with no id, a config key with no label); a shipped `node_modules` entry it does not bundle beside the same
   dependency at the approval (`dependency_clash`); a shared platform package copied into that
   lock (`brings_own_peer`) and the runtime's own admission check are refusals, and every refusal
   leaves the record and every installed folder as they were. The tree is hashed, placed as its
@@ -521,9 +527,11 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   `rebuild`. The host wiring (`hostPlatformPackages.ts`) takes this start's refusals and the
   runtime's loaded set from the boot.
 - Every act is audited (`package.request`, `package.install` / `package.update` /
-  `package.uninstall`, `package.request_dismissed`, `package.restart`), the same vocabulary the
+  `package.uninstall`, `package.rename` for an update that followed a catalogue rename,
+  `package.request_dismissed`, `package.restart`), the same vocabulary the
   project `_packages/` lane writes; the request, the approval and the restart rows carry `via`
-  (person · agent · cli) and, for an agent, its `agentId`.
+  (person · agent · cli) and, for an agent, its `agentId`; a request and an uninstall row name the
+  package's `kind` (`code` · `declarative`).
 - **Installed declarative packages** (`install/declarativePackages.ts`). The HOST decides the
   kind from the fetched tree, never the requester: `package.json#neuralis` with in-process code
   (an `app` declaration, routes, tool handlers, channels, events or lifecycle — the
@@ -537,11 +545,17 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   reader (`readForeignRoot`, every `plugin.json` / `.claude-plugin` / `.codex-plugin` /
   `.cursor-plugin` / `.antigravity-plugin` / `gemini-extension.json` form, `.mcp.json` too), so an
   MCP-only plugin is a package. The summary counts what loads and what is inert (code files, hook
-  commands, `!` shell commands: kept, never run), the MCP servers it offers (`offers` — off until
+  commands, `!` shell commands, and the parts no manifest key names — `bin/`, `workflows/`,
+  `output-styles/`, `themes/`, `monitors/`, `.lsp.json`, an MCP bundle: kept, never run), names the
+  component paths it refused (`refused`, `skills ../../x (outside the plugin)`) and its content hash,
+  carries the reader's warnings in its `notes`, the MCP servers it offers (`offers` — off until
   an agent's owner adds one: a remote one by its url, a command one to run on that user's own
   device, shown with its command line), the servers it names that are not offered and why
-  (`notOffered` — `plugin-files` for a program that starts from the plugin's own files), the values it asks for and what it uses that this host does not
-  support. The ONE rights
+  (`notOffered` — `plugin-files` for a program that starts from the plugin's own files; `text` only when
+  the code alone does not say why), the values it asks for and what it uses that this host does not
+  support. A pending code request names its surfaces (`surfaceNames`, `"<kind> <id>"`) from its own
+  `package.tgz` when it is shown, read once per request and dropped with it; the stored request keeps
+  only the count. The ONE rights
   function (`hostPlatformPackages.ts` `createInstallAuthorizer`, re-derived on every call)
   answers per scope: a user or agent scope needs `user.packages` and is the caller's own (an
   agent the caller's live session may use — nobody reaches another user's scope, `'*'`
@@ -576,8 +590,16 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   approval copies the staged tree to `<home>/packages/cache/<origin>/<name>/<version>`
   (the row's `dir`, `pluginCacheDir`, the kernel's one formula; `+<hash8>` only when that folder
   holds other bytes), writes a `kind: 'declarative'` row with its `origin`, `dir` and `contentHash`,
-  collects a folder no row names, and re-derives every active project's
-  roots — no restart (`activation: 'live'`). The name is read from the tree (`installIdentity.ts`:
+  collects a folder no row names, and reloads the installed roots of every activated or activating
+  project the row before or after reaches (`installRowReaches`) — no restart (`activation: 'live'`): the roots diff (an added root scanned, a dropped one
+  released; an update's tree is a new store folder) and one sync, never a re-read of the other roots
+  (`Installed packages reloaded` logs `wait_ms`, `roots_ms` — split into `installed_ms` and
+  `sources_ms` —, `rescan_ms`, `sync_ms`, `total_ms`). The approval (an install, an update, a removal)
+  answers once every one of those projects has loaded it, all at once, so its offers are already
+  listed; a project that failed is named in the answer's `notice` (Rescan or a restart loads it), and
+  the stored approval stands. A tree's hash verdict is held per process once its bytes were hashed
+  (the approval counts): a later derivation only checks the folder exists, so a hand edit of a stored
+  tree shows at the next Rescan or start, whose fresh hash refuses it. The name is read from the tree (`installIdentity.ts`:
   the winning manifest of the kernel reader's table, then `package.json`, else a root `SKILL.md`'s `name`, the
   folder name the upload's open carries (a browser's picked folder), the source's last segment;
   none at all is refused with what to add),
@@ -602,7 +624,26 @@ alone) and the folder it alone fills; the boot goes on without the refused ones.
   narrowest first — the user's, the project's, the platform's. `<plugin>@<catalogue>`
   (`marketplaceRef` of the kernel's `parseInstallSource`) installs the entry's source as a
   declarative package whose origin is the catalogue's name (`marketplace` on the row) — a code
-  entry is refused (`422 catalogue_code`), and an update asks through the catalogue again.
+  entry is refused (`422 catalogue_code`), and an update asks through the catalogue again. A name the
+  catalogue no longer lists follows its `renames` map: an installed row's update is staged from the entry the
+  chain leads to, under its new name (`summary.renamed` and the approval's `renamed` carry the old and
+  new name and the scope). The renamed entry may live in another folder of the same repository or
+  catalogue — the notice names where it now is —; one that moved to another repository is
+  `409 catalogue_moved` ("remove <old> and install <new>"), and an update that is no rename still may
+  not change its source (`409 catalogue_moved`). A fresh install by the old
+  name answers `404 renamed` with the new one, a name renamed to `null` `404 removed` (naming the remove command only when
+  that name is installed at the asked level), a chain that
+  cycles or ends at an unlisted name `409 renames_broken`.
+  The approved update moves the row, after the approve right is settled: the records outside the
+  host move first, through the caller's `rename` step over the exact per-project ids (`moves`; no
+  step, or a step that missed a record, is `409 rename_incomplete` and nothing changes — the
+  request waits), then the project settings keyed by its running id (trust, access feature,
+  applied grants, config) are copied onto the new id before the record names it — a value the new
+  id already holds is kept — and the old keys dropped after the reload (`renamePackageKeys`), the
+  step's drop last (its misses named in the notice); its data folder in each project is renamed
+  to the new instance's (a project whose new folder already exists keeps the old one, named in the
+  answer's notice; one a kept folder would collide with is refused at intake, `409
+  data_folder_taken`); the old row leaves the record and the update carries its audience over.
   Removing a catalogue removes its row only: the packages installed from it stay. Nothing is
   re-read by itself (`update` does it); the parsed files are held in a 16-entry LRU.
 

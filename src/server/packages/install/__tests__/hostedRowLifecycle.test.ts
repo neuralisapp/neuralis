@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   remove: vi.fn(async () => undefined),
   applyPackageGrants: vi.fn(async () => undefined),
   revokePackageGrants: vi.fn(async () => undefined),
+  invalidateRuntime: vi.fn(),
   dropPackageRow: vi.fn(async () => undefined),
   setHostedRuntimeRow: vi.fn(),
   tree: '',
@@ -22,7 +23,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../../host/bootstrap', () => ({ getRuntime: async () => ({ hosted: { add: mocks.add, remove: mocks.remove } }) }));
 vi.mock('../../PackageRuntimeManager', () => ({
-  getPackageRuntimeManager: () => ({ applyPackageGrants: mocks.applyPackageGrants, revokePackageGrants: mocks.revokePackageGrants }),
+  getPackageRuntimeManager: () => ({ applyPackageGrants: mocks.applyPackageGrants, revokePackageGrants: mocks.revokePackageGrants, invalidateRuntime: mocks.invalidateRuntime }),
 }));
 vi.mock('../../../store/ProjectStore', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../store/ProjectStore')>()),
@@ -51,7 +52,7 @@ function row(level: 'project' | 'user'): InstallRecord {
 }
 
 beforeEach(() => {
-  for (const fn of [mocks.add, mocks.remove, mocks.applyPackageGrants, mocks.revokePackageGrants, mocks.dropPackageRow, mocks.setHostedRuntimeRow]) fn.mockClear();
+  for (const fn of [mocks.add, mocks.remove, mocks.applyPackageGrants, mocks.revokePackageGrants, mocks.invalidateRuntime, mocks.dropPackageRow, mocks.setHostedRuntimeRow]) fn.mockClear();
   mocks.tree = mkdtempSync(join(tmpdir(), 'hosted-row-'));
   mkdirSync(mocks.tree, { recursive: true });
   writeFileSync(join(mocks.tree, 'package.json'), JSON.stringify({ name: 'harlow-tools', version: '0.1.0', neuralis: manifest }));
@@ -67,6 +68,22 @@ describe('applyHostedRow — the project record follows the row', () => {
     expect(mocks.remove).toHaveBeenCalledWith('harlow-tools', 'project:p1');
     expect(mocks.revokePackageGrants).toHaveBeenCalledWith('p1', 'harlow-tools', expect.objectContaining({ id: 'harlow-tools' }));
     expect(mocks.dropPackageRow).toHaveBeenCalledWith('p1', hostedRowId(row('project') as never));
+  });
+
+  it('every open workspace hears of it: one runtime invalidation per add and per removal, at every level; a row with no tree says nothing', async () => {
+    for (const level of ['project', 'user'] as const) {
+      mocks.invalidateRuntime.mockClear();
+      await applyHostedRow(row(level), true);
+      expect(mocks.invalidateRuntime.mock.calls).toEqual([['package-install', ['harlow-tools']]]);
+      await applyHostedRow(row(level), false);
+      expect(mocks.invalidateRuntime.mock.calls).toEqual([['package-install', ['harlow-tools']], ['package-uninstall', ['harlow-tools']]]);
+    }
+    // Paired control: no stored tree, nothing hosted, nothing published.
+    mocks.invalidateRuntime.mockClear();
+    mocks.tree = '';
+    await applyHostedRow(row('project'), true);
+    expect(mocks.add).toHaveBeenCalledTimes(2);
+    expect(mocks.invalidateRuntime).not.toHaveBeenCalled();
   });
 
   it('a user-level row grants nothing onto the project\'s roles, and its removal drops only its own row', async () => {

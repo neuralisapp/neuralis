@@ -1,7 +1,7 @@
 /**
  * GET /api/events — the unified workspace notification stream.
  *
- * ONE multiplexed SSE connection that fans nine low-rate channels out to the
+ * ONE multiplexed SSE connection that fans ten low-rate channels out to the
  * client over a single HTTP/1.1 connection:
  *   - `runtime`      — package-runtime invalidation (host PackageRuntime)
  *   - `presence`     — project user presence (agent-core `presenceBus`)
@@ -13,6 +13,9 @@
  *   - `devices`      — a paired device's state transition (agent-core; `{deviceId,
  *                      status}` only, for a device the caller owns, may list
  *                      platform-wide, or sees a source of in this project)
+ *   - `agents`       — an agent of this project was created, edited or deleted
+ *                      (agent-core; `{projectId}` only, for a caller holding
+ *                      `core.agents` — the client re-reads its own agent list)
  *   - `project`      — a project record this user is (or just was) a member of
  *                      changed (host `ProjectStore`; the payload is the project id
  *                      only, the client re-reads its own projected list)
@@ -59,7 +62,8 @@
  * filesystem authorizes EACH requested agentId deny-by-default inside the brain-core
  * adapter; devices pairs its module feature (`core.agents`) with the device rule
  * per event (owner · `platform.users` · a source visible in this project) inside
- * agent-core; project is membership-gated per event inside the host store;
+ * agent-core; agents pairs the same feature with the same-project check and the
+ * caller's session re-resolved on a short TTL, per event inside agent-core; project is membership-gated per event inside the host store;
  * notifications reaches only the recipient user's own connections. No channel can emit an event the per-route gate would block. The
  * connection itself CLOSES when the host revokes its principal (disabled,
  * deleted, sessions reset, removed from or archived out of this project) —

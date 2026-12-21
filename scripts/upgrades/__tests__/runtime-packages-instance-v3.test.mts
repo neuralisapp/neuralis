@@ -8,7 +8,7 @@
  */
 
 import { afterAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { packageInstanceId } from '@neuralis/package-system/contracts';
@@ -32,7 +32,8 @@ function put(path: string, text: string): void {
 }
 
 function home(extraRows: unknown[] = []) {
-  const root = mkdtempSync(join(tmpdir(), 'nrs-instance-v3-'));
+  // The real path: on macOS the temp folder is a symlink, and the step records resolved paths.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'nrs-instance-v3-')));
   dirs.push(root);
   const appRoot = join(root, 'app');
   const projectsRoot = join(root, 'projects');

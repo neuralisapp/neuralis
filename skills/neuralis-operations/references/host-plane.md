@@ -25,6 +25,8 @@ neuralis device install         # the login service, the confinement helper, a c
 neuralis device grant DIR       # let the app read DIR (--write to change it; --device ID with several pairings)
 neuralis device dismiss DIR     # drop a waiting request you will not grant (--write / --exec / --device ID as on grant)
 neuralis device status          # pairing, ceiling, helper, link, readiness, pending requests
+neuralis device dismiss --mcp ID  # drop a stopped MCP server's row; its approval stays
+neuralis device clean [FOLDER]  # list the server folders Neuralis made in your home; delete one you name
 neuralis device run             # the broker in the foreground, instead of the service
 ```
 
@@ -198,7 +200,7 @@ server id with the same command, arguments, folder and env, and another member's
 ```bash
 neuralis device status                          # "MCP commands waiting": each in full, its id, whose run, ×count
 neuralis device grant --mcp ID [--device ID]    # approve that one waiting command, exactly as status showed it
-neuralis device grant --mcp ID_OR_HASH --revoke # take an approval back; a running copy ends within 30 s
+neuralis device grant --mcp ID_OR_HASH --revoke # take an approval back; a running copy ends at once
 neuralis device grant --mcp-standing [--device ID] [--revoke]  # start YOUR OWN runs from that pairing's host without asking
 ```
 
